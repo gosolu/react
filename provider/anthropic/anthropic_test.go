@@ -557,3 +557,117 @@ data: {"type":"message_stop"}
 		t.Fatalf("expected RedactedThinking ['stream_redacted_blob'], got %+v", resp.Message.RedactedThinking)
 	}
 }
+
+func TestAnthropicConsecutiveUserCollapseAndEmptyBlocks(t *testing.T) {
+	var capturedBody map[string]any
+	p := New(provider.Config{
+		APIKey: "ant-key",
+		Client: &stubClient{
+			postFunc: func(_ context.Context, _ string, _ map[string]string, body io.Reader) (io.ReadCloser, error) {
+				_ = json.NewDecoder(body).Decode(&capturedBody)
+				return io.NopCloser(strings.NewReader(`{"id":"m1","type":"message","role":"assistant","content":[{"type":"text","text":"ok"}],"stop_reason":"refusal"}`)), nil
+			},
+		},
+	})
+
+	req := &react.Request{
+		Model: "claude-3-7-sonnet",
+		Messages: []react.Message{
+			react.UserText("hello"),
+			react.UserText("<system-reminder>\ncontext\n</system-reminder>"),
+			{
+				Role:      react.RoleAssistant,
+				Reasoning: "unsigned only, should not emit empty assistant turn",
+			},
+			{
+				Role:    react.RoleAssistant,
+				Content: []react.Part{react.TextPart("calling tool")},
+				ToolCalls: []react.ToolCall{
+					{ID: "tu_1", Name: "t1", Arguments: json.RawMessage(`{}`)},
+				},
+			},
+			react.ToolResultMessage("tu_1", "t1", []react.Part{react.TextPart("result")}, false),
+			react.UserText("<system-reminder>\nafter tool\n</system-reminder>"),
+		},
+		Tools: []react.ToolSpec{
+			{Name: "t1", Description: "d", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		},
+		ToolChoice: react.ToolChoiceNone,
+		Extra:      map[string]any{"max_tokens": 16000},
+	}
+
+	resp, err := p.Generate(context.Background(), req)
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	if resp.StopReason != react.StopContentFilter {
+		t.Fatalf("expected refusal -> StopContentFilter, got %q", resp.StopReason)
+	}
+
+	// Extra max_tokens must not be overwritten by 4096 default
+	if got := capturedBody["max_tokens"].(float64); got != 16000 {
+		t.Fatalf("max_tokens = %v, want 16000", got)
+	}
+
+	// ToolChoiceNone must send {"type":"none"}
+	tc, ok := capturedBody["tool_choice"].(map[string]any)
+	if !ok || tc["type"] != "none" {
+		t.Fatalf("tool_choice = %+v, want {type: none}", capturedBody["tool_choice"])
+	}
+
+	// Messages must strictly alternate: [user (2 text blocks), assistant, user (tool_result + reminder)]
+	msgs := capturedBody["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 alternating messages, got %d: %+v", len(msgs), msgs)
+	}
+	if msgs[0].(map[string]any)["role"] != "user" || len(msgs[0].(map[string]any)["content"].([]any)) != 2 {
+		t.Fatalf("msg 0 = %+v", msgs[0])
+	}
+	if msgs[1].(map[string]any)["role"] != "assistant" {
+		t.Fatalf("msg 1 = %+v", msgs[1])
+	}
+	if msgs[2].(map[string]any)["role"] != "user" || len(msgs[2].(map[string]any)["content"].([]any)) != 2 {
+		t.Fatalf("msg 2 = %+v", msgs[2])
+	}
+}
+
+func TestAnthropicStreamUsageNonAliasingAndEventFallback(t *testing.T) {
+	// No "event:" lines — relies on JSON "type" fallback
+	sseData := `data: {"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","usage":{"input_tokens":10,"output_tokens":1}}}
+
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}
+
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}
+
+data: {"type":"message_stop"}
+`
+	p := New(provider.Config{
+		APIKey: "ant-key",
+		Client: &stubClient{
+			streamFunc: func(_ context.Context, _ string, _ map[string]string, _ io.Reader) iter.Seq2[provider.SSEEvent, error] {
+				return provider.ReadSSE(strings.NewReader(sseData))
+			},
+		},
+	})
+
+	var usageEvents []*react.Usage
+	var acc react.Accumulator
+	for ev, err := range p.Stream(context.Background(), &react.Request{Model: "claude-3-7-sonnet"}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Type == react.StreamUsage {
+			usageEvents = append(usageEvents, ev.Usage)
+		}
+		acc.Add(ev)
+	}
+	if len(usageEvents) != 2 {
+		t.Fatalf("expected 2 usage events, got %d", len(usageEvents))
+	}
+	if usageEvents[0].OutputTokens != 1 || usageEvents[1].OutputTokens != 25 {
+		t.Fatalf("StreamUsage pointer aliased across events: first=%+v second=%+v", usageEvents[0], usageEvents[1])
+	}
+	if acc.Response().Message.Text() != "Hi" {
+		t.Fatalf("text = %q, want Hi", acc.Response().Message.Text())
+	}
+}

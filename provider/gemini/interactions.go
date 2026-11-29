@@ -170,22 +170,40 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 
 			switch eventType {
 			case "step.start":
-				if eventWire.Step != nil && eventWire.Step.Type == "function_call" {
-					toolCallSeen = true
-					idx := toolCallIndex
-					toolCallIndex++
-					if !yield(react.StreamEvent{
-						Type:       react.StreamToolCallStart,
-						Index:      idx,
-						ToolCallID: eventWire.Step.ID,
-						ToolName:   eventWire.Step.Name,
-						Signature:  eventWire.Step.Signature,
-					}, nil) {
-						return
+				if eventWire.Step != nil {
+					switch eventWire.Step.Type {
+					case "function_call":
+						toolCallSeen = true
+						idx := toolCallIndex
+						toolCallIndex++
+						var argsDelta string
+						if raw := strings.TrimSpace(string(eventWire.Step.Arguments)); raw != "" && raw != "null" && raw != "{}" {
+							argsDelta = raw
+						}
+						if !yield(react.StreamEvent{
+							Type:       react.StreamToolCallStart,
+							Index:      idx,
+							ToolCallID: eventWire.Step.ID,
+							ToolName:   eventWire.Step.Name,
+							Signature:  eventWire.Step.Signature,
+							ArgsDelta:  argsDelta,
+						}, nil) {
+							return
+						}
+					case "thought":
+						if eventWire.Step.Text != "" || eventWire.Step.Signature != "" {
+							if !yield(react.StreamEvent{
+								Type:      react.StreamReasoningDelta,
+								Text:      eventWire.Step.Text,
+								Signature: eventWire.Step.Signature,
+							}, nil) {
+								return
+							}
+						}
 					}
 				}
 
-			case "step.delta":
+			case "step.delta", "content.delta":
 				if d := eventWire.Delta; d != nil {
 					switch d.Type {
 					case "text":
@@ -194,7 +212,7 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 								return
 							}
 						}
-					case "thought":
+					case "thought", "thought_summary":
 						if d.Text != "" || d.Signature != "" {
 							if !yield(react.StreamEvent{
 								Type:      react.StreamReasoningDelta,
@@ -214,6 +232,7 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 							}
 						}
 					case "arguments", "arguments_delta":
+						toolCallSeen = true
 						argsDelta := d.Arguments
 						if argsDelta == "" {
 							argsDelta = d.PartialArguments
@@ -243,12 +262,13 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 						return
 					}
 				}
-				if eventWire.Status == "requires_action" {
+				switch eventWire.Status {
+				case "requires_action":
 					finishedCleanly = true
 					if !yield(react.StreamEvent{Type: react.StreamDone, StopReason: react.StopToolCall}, nil) {
 						return
 					}
-				} else if eventWire.Status == "completed" {
+				case "completed":
 					finishedCleanly = true
 					stopReason := react.StopEnd
 					if toolCallSeen {
@@ -257,6 +277,19 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 					if !yield(react.StreamEvent{Type: react.StreamDone, StopReason: stopReason}, nil) {
 						return
 					}
+				case "incomplete":
+					finishedCleanly = true
+					if !yield(react.StreamEvent{Type: react.StreamDone, StopReason: react.StopLength}, nil) {
+						return
+					}
+				case "cancelled":
+					finishedCleanly = true
+					if !yield(react.StreamEvent{Type: react.StreamDone, StopReason: react.StopContentFilter}, nil) {
+						return
+					}
+				case "failed":
+					yield(react.StreamEvent{}, fmt.Errorf("gemini stream error: interaction failed: %s", sse.Data))
+					return
 				}
 
 			case "interaction.requires_action":
@@ -265,17 +298,39 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 					return
 				}
 
-			case "interaction.completed":
+			case "interaction.failed":
+				yield(react.StreamEvent{}, fmt.Errorf("gemini stream error: interaction failed: %s", sse.Data))
+				return
+
+			case "interaction.completed", "interaction.complete":
 				finishedCleanly = true
-				if eventWire.Interaction != nil && eventWire.Interaction.Usage != nil {
-					u := eventWire.Interaction.Usage.toUsage()
+				var status string
+				var usage *interactionUsageWire
+				if eventWire.Interaction != nil {
+					status = eventWire.Interaction.Status
+					usage = eventWire.Interaction.Usage
+				}
+				if usage == nil {
+					usage = eventWire.Usage
+				}
+				if usage != nil {
+					u := usage.toUsage()
 					if !yield(react.StreamEvent{Type: react.StreamUsage, Usage: &u}, nil) {
 						return
 					}
 				}
+				if status == "failed" {
+					yield(react.StreamEvent{}, fmt.Errorf("gemini stream error: interaction failed: %s", sse.Data))
+					return
+				}
 				stopReason := react.StopEnd
-				if toolCallSeen {
+				switch {
+				case toolCallSeen || status == "requires_action":
 					stopReason = react.StopToolCall
+				case status == "incomplete":
+					stopReason = react.StopLength
+				case status == "cancelled":
+					stopReason = react.StopContentFilter
 				}
 				if !yield(react.StreamEvent{Type: react.StreamDone, StopReason: stopReason}, nil) {
 					return
@@ -324,13 +379,17 @@ func (p *Provider) buildInteractionsRequestBody(req *react.Request, stream bool)
 	if req.Temperature != nil {
 		genConfig["temperature"] = *req.Temperature
 	}
-	if req.ResponseFormat != nil {
-		genConfig["response_mime_type"] = "application/json"
+	if req.ResponseFormat != nil && body["response_format"] == nil {
+		rf := map[string]any{
+			"type":      "text",
+			"mime_type": "application/json",
+		}
 		if len(req.ResponseFormat.Schema) > 0 {
 			if schema := parseCleanedSchema(req.ResponseFormat.Schema); schema != nil {
-				genConfig["response_schema"] = schema
+				rf["schema"] = schema
 			}
 		}
+		body["response_format"] = rf
 	}
 	if req.ToolChoice != "" {
 		switch req.ToolChoice {
@@ -442,13 +501,14 @@ func (p *Provider) buildInteractionsRequestBody(req *react.Request, stream bool)
 
 	// 5. Tools
 	var tools []map[string]any
-	if existingTools, ok := body["tools"].([]any); ok {
+	switch existingTools := body["tools"].(type) {
+	case []any:
 		for _, et := range existingTools {
 			if m, ok := et.(map[string]any); ok {
 				tools = append(tools, m)
 			}
 		}
-	} else if existingTools, ok := body["tools"].([]map[string]any); ok {
+	case []map[string]any:
 		tools = append(tools, existingTools...)
 	}
 

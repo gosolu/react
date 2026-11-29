@@ -3,6 +3,8 @@ package react
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -40,6 +42,27 @@ func TestFileStore(t *testing.T) {
 	sessions := fs2.Sessions()
 	if len(sessions) == 0 {
 		t.Fatal("expected at least one session in Sessions()")
+	}
+
+	// Long session ID (>150 bytes) must not fail with ENAMETOOLONG and must round-trip Sessions().
+	longID := "tenant-" + strings.Repeat("abcdefghij", 18) // 187 bytes
+	if err := fs2.Append(ctx, longID, UserText("long session msg")); err != nil {
+		t.Fatalf("Append long session ID failed: %v", err)
+	}
+	gotLong, err := fs2.Load(ctx, longID)
+	if err != nil || len(gotLong) != 1 || gotLong[0].Text() != "long session msg" {
+		t.Fatalf("Load long session ID = %+v, err=%v", gotLong, err)
+	}
+	if !slices.Contains(fs2.Sessions(), longID) {
+		t.Fatalf("Sessions() did not return long session ID: %v", fs2.Sessions())
+	}
+	if err := fs2.Delete(ctx, longID); err != nil {
+		t.Fatalf("Delete long session ID failed: %v", err)
+	}
+
+	// Empty session ID must return error.
+	if err := fs2.Append(ctx, "", UserText("x")); err == nil {
+		t.Fatal("expected error on empty session ID")
 	}
 }
 

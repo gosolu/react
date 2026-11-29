@@ -267,3 +267,96 @@ func TestExecutorSemaphoreCancellationAndUncooperativeTool(t *testing.T) {
 		}
 	})
 }
+
+func TestSchemaEmbeddedShadowingPointerAndBoolEnum(t *testing.T) {
+	type Base struct {
+		ID   string `json:"id"`
+		From string `json:"from"`
+	}
+	type OptBase struct {
+		Extra string `json:"extra"`
+	}
+	type Outer struct {
+		Base
+		*OptBase
+		ID   int  `json:"id"` // shadows Base.ID
+		Flag bool `json:"flag" enum:"true,false"`
+	}
+
+	if string(Schema(nil)) != "{}" {
+		t.Fatalf("Schema(nil) = %s, want {}", string(Schema(nil)))
+	}
+
+	var s map[string]any
+	if err := json.Unmarshal(SchemaFor[Outer](), &s); err != nil {
+		t.Fatal(err)
+	}
+	props := s["properties"].(map[string]any)
+	if props["id"].(map[string]any)["type"] != "integer" {
+		t.Fatalf("outer ID should shadow Base.ID, got %+v", props["id"])
+	}
+	flagEnum := props["flag"].(map[string]any)["enum"].([]any)
+	if len(flagEnum) != 2 || flagEnum[0] != true || flagEnum[1] != false {
+		t.Fatalf("expected boolean enum [true false], got %+v", flagEnum)
+	}
+
+	req := s["required"].([]any)
+	seen := map[string]int{}
+	for _, r := range req {
+		seen[r.(string)]++
+	}
+	if seen["id"] != 1 {
+		t.Fatalf("expected unique 'id' in required, got %v", req)
+	}
+	if seen["from"] != 1 || seen["flag"] != 1 {
+		t.Fatalf("expected 'from' and 'flag' required, got %v", req)
+	}
+	if seen["extra"] != 0 {
+		t.Fatalf("pointer-embedded field 'extra' should be optional, got required=%v", req)
+	}
+}
+
+func TestTimeoutAndTruncateMiddlewareEdgeCases(t *testing.T) {
+	// TimeoutMiddleware must unblock uncooperative tool
+	block := make(chan struct{})
+	defer close(block)
+	hung := TimeoutMiddleware(30 * time.Millisecond)(func(context.Context, ToolCall) (ToolResult, error) {
+		<-block
+		return TextResult("never"), nil
+	})
+	start := time.Now()
+	_, err := hung(context.Background(), ToolCall{ID: "1", Name: "hung"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("TimeoutMiddleware blocked too long: %v", time.Since(start))
+	}
+
+	// TruncateMiddleware(0) is a no-op; positive limit sets Truncated without mutating input
+	origParts := []Part{TextPart("abcdefghij")}
+	noopRes, err := TruncateMiddleware(0)(func(context.Context, ToolCall) (ToolResult, error) {
+		return ToolResult{Content: origParts}, nil
+	})(context.Background(), ToolCall{})
+	if err != nil || noopRes.Text() != "abcdefghij" || noopRes.Truncated {
+		t.Fatalf("TruncateMiddleware(0) = %+v, err=%v", noopRes, err)
+	}
+
+	truncRes, err := TruncateMiddleware(4)(func(context.Context, ToolCall) (ToolResult, error) {
+		return ToolResult{Content: origParts}, nil
+	})(context.Background(), ToolCall{})
+	if err != nil || !truncRes.Truncated || origParts[0].Text != "abcdefghij" {
+		t.Fatalf("TruncateMiddleware(4) mutated original or missed Truncated: res=%+v orig=%q", truncRes, origParts[0].Text)
+	}
+
+	// Nil tool / nil handler safety
+	if err := NewToolRegistry().Register(nil); err == nil {
+		t.Fatal("expected error registering nil tool")
+	}
+	if _, err := NewRawTool(ToolSpec{Name: "nilfn"}, nil).Call(context.Background(), nil); err == nil {
+		t.Fatal("expected error calling nil raw tool handler")
+	}
+	if _, err := NewTool[struct{}, string]("nilfn", "d", nil).Call(context.Background(), nil); err == nil {
+		t.Fatal("expected error calling nil typed tool handler")
+	}
+}

@@ -1,5 +1,5 @@
 ---
-name: math-helper
+name: math
 description: Perform advanced mathematical operations and step-by-step problem solving.
 allowed-tools: [add, multiply]
 ---

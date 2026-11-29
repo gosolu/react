@@ -74,10 +74,14 @@ func (p *Provider) Generate(ctx context.Context, req *react.Request) (*react.Res
 		case "text":
 			msg.Content = append(msg.Content, react.TextPart(block.Text))
 		case "tool_use":
+			input := block.Input
+			if len(input) == 0 {
+				input = json.RawMessage("{}")
+			}
 			msg.ToolCalls = append(msg.ToolCalls, react.ToolCall{
 				ID:        block.ID,
 				Name:      block.Name,
-				Arguments: block.Input,
+				Arguments: input,
 			})
 		}
 	}
@@ -121,7 +125,17 @@ func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[rea
 				return
 			}
 
-			switch sse.Event {
+			eventType := sse.Event
+			if eventType == "" || eventType == "message" {
+				var env struct {
+					Type string `json:"type"`
+				}
+				if json.Unmarshal([]byte(sse.Data), &env) == nil {
+					eventType = env.Type
+				}
+			}
+
+			switch eventType {
 			case "message_start":
 				var start messageStartEvent
 				if json.Unmarshal([]byte(sse.Data), &start) == nil {
@@ -129,7 +143,8 @@ func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[rea
 					currentUsage.OutputTokens = start.Message.Usage.OutputTokens
 					currentUsage.CacheReadTokens = start.Message.Usage.CacheReadInputTokens
 					currentUsage.CacheWriteTokens = start.Message.Usage.CacheCreationInputTokens
-					if !yield(react.StreamEvent{Type: react.StreamUsage, Usage: &currentUsage}, nil) {
+					u := currentUsage
+					if !yield(react.StreamEvent{Type: react.StreamUsage, Usage: &u}, nil) {
 						return
 					}
 				}
@@ -182,8 +197,20 @@ func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[rea
 			case "message_delta":
 				var msgDelta messageDeltaEvent
 				if json.Unmarshal([]byte(sse.Data), &msgDelta) == nil {
-					currentUsage.OutputTokens = msgDelta.Usage.OutputTokens
-					if !yield(react.StreamEvent{Type: react.StreamUsage, Usage: &currentUsage}, nil) {
+					if msgDelta.Usage.InputTokens > 0 {
+						currentUsage.InputTokens = msgDelta.Usage.InputTokens
+					}
+					if msgDelta.Usage.OutputTokens > 0 {
+						currentUsage.OutputTokens = msgDelta.Usage.OutputTokens
+					}
+					if msgDelta.Usage.CacheReadInputTokens > 0 {
+						currentUsage.CacheReadTokens = msgDelta.Usage.CacheReadInputTokens
+					}
+					if msgDelta.Usage.CacheCreationInputTokens > 0 {
+						currentUsage.CacheWriteTokens = msgDelta.Usage.CacheCreationInputTokens
+					}
+					u := currentUsage
+					if !yield(react.StreamEvent{Type: react.StreamUsage, Usage: &u}, nil) {
 						return
 					}
 					if msgDelta.Delta.StopReason != "" {
@@ -197,6 +224,11 @@ func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[rea
 					}
 				}
 			case "message_stop":
+				if !finishedCleanly {
+					if !yield(react.StreamEvent{Type: react.StreamDone, StopReason: react.StopEnd}, nil) {
+						return
+					}
+				}
 				return
 			}
 		}
@@ -225,11 +257,11 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 	body["model"] = req.Model
 	body["stream"] = stream
 
-	maxTokens := req.MaxTokens
-	if maxTokens <= 0 {
-		maxTokens = 4096 // Anthropic requires max_tokens
+	if req.MaxTokens > 0 {
+		body["max_tokens"] = req.MaxTokens
+	} else if body["max_tokens"] == nil {
+		body["max_tokens"] = 4096 // Anthropic requires max_tokens
 	}
-	body["max_tokens"] = maxTokens
 
 	if req.Temperature != nil {
 		body["temperature"] = *req.Temperature
@@ -251,10 +283,8 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 		case react.RoleSystem:
 			systemParts = append(systemParts, m.Text())
 		case react.RoleUser:
-			messages = append(messages, map[string]any{
-				"role":    "user",
-				"content": buildAnthropicContentBlocks(m.Content),
-			})
+			blocks := buildAnthropicContentBlocks(m.Content)
+			messages = appendAnthropicMessage(messages, "user", blocks)
 		case react.RoleAssistant:
 			var content []map[string]any
 			if m.Reasoning != "" && m.ReasoningSignature != "" {
@@ -279,7 +309,7 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 			}
 			for _, tc := range m.ToolCalls {
 				var parsedArgs any
-				if err := json.Unmarshal(tc.Arguments, &parsedArgs); err != nil {
+				if err := json.Unmarshal(tc.Arguments, &parsedArgs); err != nil || parsedArgs == nil {
 					parsedArgs = map[string]any{}
 				}
 				content = append(content, map[string]any{
@@ -289,10 +319,7 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 					"input": parsedArgs,
 				})
 			}
-			messages = append(messages, map[string]any{
-				"role":    "assistant",
-				"content": content,
-			})
+			messages = appendAnthropicMessage(messages, "assistant", content)
 		case react.RoleTool:
 			// In Anthropic, tool results go into a "user" turn with type="tool_result"
 			var resBody any = m.Text()
@@ -305,15 +332,7 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 				"content":     resBody,
 				"is_error":    m.IsError,
 			}
-			// Collapse with previous user turn if consecutive
-			if n := len(messages); n > 0 && messages[n-1]["role"] == "user" {
-				messages[n-1]["content"] = append(messages[n-1]["content"].([]map[string]any), resContent)
-			} else {
-				messages = append(messages, map[string]any{
-					"role":    "user",
-					"content": []map[string]any{resContent},
-				})
-			}
+			messages = appendAnthropicMessage(messages, "user", []map[string]any{resContent})
 		}
 	}
 
@@ -340,7 +359,9 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 			body["tool_choice"] = map[string]string{"type": "auto"}
 		case react.ToolChoiceRequired:
 			body["tool_choice"] = map[string]string{"type": "any"}
-		case "", react.ToolChoiceNone:
+		case react.ToolChoiceNone:
+			body["tool_choice"] = map[string]string{"type": "none"}
+		case "":
 			// omit
 		default:
 			body["tool_choice"] = map[string]string{
@@ -353,6 +374,20 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 	return body
 }
 
+func appendAnthropicMessage(messages []map[string]any, role string, blocks []map[string]any) []map[string]any {
+	if len(blocks) == 0 {
+		return messages
+	}
+	if n := len(messages); n > 0 && messages[n-1]["role"] == role {
+		messages[n-1]["content"] = append(messages[n-1]["content"].([]map[string]any), blocks...)
+		return messages
+	}
+	return append(messages, map[string]any{
+		"role":    role,
+		"content": blocks,
+	})
+}
+
 func buildAnthropicOutputConfig(rf *react.ResponseFormat) map[string]any {
 	typ := rf.Type
 	if typ == "" && len(rf.Schema) > 0 {
@@ -361,7 +396,7 @@ func buildAnthropicOutputConfig(rf *react.ResponseFormat) map[string]any {
 	if typ == "json_schema" && len(rf.Schema) > 0 {
 		var schema map[string]any
 		if json.Unmarshal(rf.Schema, &schema) == nil {
-			ensureAnthropicStrictSchema(schema)
+			provider.NormalizeStrictSchema(schema, false)
 			return map[string]any{
 				"format": map[string]any{
 					"type":   "json_schema",
@@ -381,30 +416,14 @@ func buildAnthropicOutputConfig(rf *react.ResponseFormat) map[string]any {
 	return nil
 }
 
-func ensureAnthropicStrictSchema(m map[string]any) {
-	if m["type"] == "object" {
-		if _, exists := m["additionalProperties"]; !exists {
-			m["additionalProperties"] = false
-		}
-	}
-	if props, ok := m["properties"].(map[string]any); ok {
-		for _, v := range props {
-			if sub, ok := v.(map[string]any); ok {
-				ensureAnthropicStrictSchema(sub)
-			}
-		}
-	}
-	if items, ok := m["items"].(map[string]any); ok {
-		ensureAnthropicStrictSchema(items)
-	}
-}
-
 func buildAnthropicContentBlocks(parts []react.Part) []map[string]any {
 	out := make([]map[string]any, 0, len(parts))
 	for _, p := range parts {
 		switch p.Type {
 		case react.PartText:
-			out = append(out, map[string]any{"type": "text", "text": p.Text})
+			if p.Text != "" {
+				out = append(out, map[string]any{"type": "text", "text": p.Text})
+			}
 		case react.PartImage:
 			out = append(out, buildAnthropicImageBlock(p))
 		}
@@ -445,6 +464,8 @@ func mapStopReason(r string) react.StopReason {
 		return react.StopToolCall
 	case "max_tokens":
 		return react.StopLength
+	case "refusal":
+		return react.StopContentFilter
 	default:
 		return react.StopOther
 	}
@@ -502,6 +523,9 @@ type messageDeltaEvent struct {
 		StopReason string `json:"stop_reason"`
 	} `json:"delta"`
 	Usage struct {
-		OutputTokens int `json:"output_tokens"`
+		InputTokens              int `json:"input_tokens"`
+		OutputTokens             int `json:"output_tokens"`
+		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+		CacheReadInputTokens     int `json:"cache_read_input_tokens"`
 	} `json:"usage"`
 }

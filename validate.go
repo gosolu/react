@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"time"
 )
 
@@ -45,8 +46,14 @@ func (a *Agent) Validate() error {
 	if err := validateBudget(a.cfg.budget); err != nil {
 		errs = append(errs, err)
 	}
-	if a.cfg.responseFormat != nil && len(a.cfg.responseFormat.Schema) > 0 && !json.Valid(a.cfg.responseFormat.Schema) {
-		errs = append(errs, errors.New("agent: response format has an invalid JSON schema"))
+	if a.cfg.temperature != nil && (math.IsNaN(*a.cfg.temperature) || math.IsInf(*a.cfg.temperature, 0)) {
+		errs = append(errs, fmt.Errorf("agent: temperature must be finite, got %v", *a.cfg.temperature))
+	}
+	if err := validateResponseFormat(a.cfg.responseFormat); err != nil {
+		errs = append(errs, err)
+	}
+	if cs, ok := a.cfg.ctxManager.(*ContextSummarizer); ok && cs != nil && cs.Provider == nil {
+		errs = append(errs, errors.New("agent: context summarizer provider is required"))
 	}
 	if a.skills != nil {
 		if err := a.skills.Validate(); err != nil {
@@ -59,23 +66,46 @@ func (a *Agent) Validate() error {
 		specs = a.registry.Specs()
 	}
 	for _, spec := range specs {
-		if spec.Name == "" {
-			errs = append(errs, errors.New("agent: tool with empty name"))
-			continue
+		if err := validateToolSpec(spec); err != nil {
+			errs = append(errs, err)
 		}
-		if spec.Annotations.Destructive && spec.Annotations.ReadOnly {
-			errs = append(errs, fmt.Errorf("agent: tool %q cannot be both Destructive and ReadOnly", spec.Name))
-		}
-		if len(spec.InputSchema) == 0 {
-			errs = append(errs, fmt.Errorf("agent: tool %q has no input schema", spec.Name))
-			continue
-		}
-		if !json.Valid(spec.InputSchema) {
-			errs = append(errs, fmt.Errorf("agent: tool %q has an invalid JSON input schema", spec.Name))
-		}
-		if spec.MaxOutput < 0 {
-			errs = append(errs, fmt.Errorf("agent: tool %q has a negative max output", spec.Name))
-		}
+	}
+	return errors.Join(errs...)
+}
+
+func validateResponseFormat(rf *ResponseFormat) error {
+	if rf == nil {
+		return nil
+	}
+	switch rf.Type {
+	case "", "json_object", "json_schema":
+	default:
+		return fmt.Errorf("agent: unsupported response format type %q", rf.Type)
+	}
+	if rf.Type == "json_schema" && len(rf.Schema) == 0 {
+		return errors.New("agent: response format of type json_schema requires a schema")
+	}
+	if len(rf.Schema) > 0 && !json.Valid(rf.Schema) {
+		return errors.New("agent: response format has an invalid JSON schema")
+	}
+	return nil
+}
+
+func validateToolSpec(spec ToolSpec) error {
+	var errs []error
+	if spec.Name == "" {
+		return errors.New("agent: tool with empty name")
+	}
+	if spec.Annotations.Destructive && spec.Annotations.ReadOnly {
+		errs = append(errs, fmt.Errorf("agent: tool %q cannot be both Destructive and ReadOnly", spec.Name))
+	}
+	if len(spec.InputSchema) == 0 {
+		errs = append(errs, fmt.Errorf("agent: tool %q has no input schema", spec.Name))
+	} else if !json.Valid(spec.InputSchema) {
+		errs = append(errs, fmt.Errorf("agent: tool %q has an invalid JSON input schema", spec.Name))
+	}
+	if spec.MaxOutput < 0 {
+		errs = append(errs, fmt.Errorf("agent: tool %q has a negative max output", spec.Name))
 	}
 	return errors.Join(errs...)
 }

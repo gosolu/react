@@ -33,7 +33,10 @@ func (a *Agent) Stream(ctx context.Context, sessionID, input string, opts ...Run
 		rcfg := newRunConfig(opts)
 
 		ch := make(chan Event)
-		var runErr error
+		var (
+			runRes *Result
+			runErr error
+		)
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
@@ -44,7 +47,7 @@ func (a *Agent) Stream(ctx context.Context, sessionID, input string, opts ...Run
 					runErr = fmt.Errorf("agent: stream panic recovered: %v\n%s", r, debug.Stack())
 				}
 			}()
-			_, runErr = a.execute(ctx, sessionID, input, rcfg, true, func(ev Event) bool {
+			runRes, runErr = a.execute(ctx, sessionID, input, rcfg, true, func(ev Event) bool {
 				if ctx.Err() != nil {
 					return false
 				}
@@ -68,7 +71,17 @@ func (a *Agent) Stream(ctx context.Context, sessionID, input string, opts ...Run
 		}
 		wg.Wait()
 		if runErr != nil {
-			yield(Event{Type: EventError, Agent: a.cfg.name, Err: runErr}, runErr)
+			errEv := Event{
+				Type:  EventError,
+				Agent: a.cfg.name,
+				Depth: depthFrom(ctx),
+				Err:   runErr,
+			}
+			if runRes != nil {
+				errEv.RunID = runRes.RunID
+				errEv.Turn = runRes.Turns
+			}
+			yield(errEv, runErr)
 		}
 	}
 }
@@ -76,7 +89,9 @@ func (a *Agent) Stream(ctx context.Context, sessionID, input string, opts ...Run
 func newRunConfig(opts []RunOption) runConfig {
 	var r runConfig
 	for _, o := range opts {
-		o(&r)
+		if o != nil {
+			o(&r)
+		}
 	}
 	return r
 }

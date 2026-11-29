@@ -393,3 +393,70 @@ func TestStructuredPermissionMatchingShellMetacharacters(t *testing.T) {
 		}
 	})
 }
+
+func TestURLDriveCleanPathAndNilApprover(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("URL unscoped and scoped matching", func(t *testing.T) {
+		fetchSpec := ToolSpec{
+			Name:        "fetch",
+			Description: "HTTP GET",
+			Annotations: ToolAnnotations{Destructive: true},
+		}
+		rules := PermissionRules{
+			Allow: []string{"fetch(https://api.example.com/*)"},
+		}
+		okCall := ToolCall{Name: "fetch", Arguments: json.RawMessage(`{"url":"https://api.example.com/v1/items"}`)}
+		if dec := rules.Check(ctx, fetchSpec, okCall); dec != PolicyAllow {
+			t.Fatalf("expected https URL rule to match, got %s", dec)
+		}
+		badCall := ToolCall{Name: "fetch", Arguments: json.RawMessage(`{"url":"https://evil.com/v1/items"}`)}
+		if dec := rules.Check(ctx, fetchSpec, badCall); dec == PolicyAllow {
+			t.Fatalf("expected non-matching URL to be rejected, got %s", dec)
+		}
+
+		scopedRules := PermissionRules{
+			Allow: []string{"fetch(url:https://api.example.com/*)"},
+		}
+		if dec := scopedRules.Check(ctx, fetchSpec, okCall); dec != PolicyAllow {
+			t.Fatalf("expected scoped url:https:// rule to match, got %s", dec)
+		}
+	})
+
+	t.Run("Windows drive path rule", func(t *testing.T) {
+		readSpec := ToolSpec{Name: "read_file", Annotations: ToolAnnotations{Destructive: true}}
+		rules := PermissionRules{Allow: []string{`read_file(C:\Users\alice\*)`}}
+		call := ToolCall{Name: "read_file", Arguments: json.RawMessage(`{"path":"C:\\Users\\alice\\doc.txt"}`)}
+		if dec := rules.Check(ctx, readSpec, call); dec != PolicyAllow {
+			t.Fatalf("expected Windows drive path rule to match, got %s", dec)
+		}
+	})
+
+	t.Run("cleanPath relative root wildcards", func(t *testing.T) {
+		if got := cleanPath("./*"); got != "*" {
+			t.Fatalf("cleanPath(./*) = %q, want *", got)
+		}
+		if got := cleanPath("./**"); got != "**" {
+			t.Fatalf("cleanPath(./**) = %q, want **", got)
+		}
+	})
+
+	t.Run("additional shell metacharacters blocked", func(t *testing.T) {
+		bashSpec := ToolSpec{Name: "Bash", Annotations: ToolAnnotations{Destructive: true}}
+		rules := PermissionRules{Allow: []string{"Bash(git:*)"}}
+		for _, cmd := range []string{"git status [a-z]", "git log ~root", "git status # comment"} {
+			args, _ := json.Marshal(map[string]string{"command": cmd})
+			if dec := rules.Check(ctx, bashSpec, ToolCall{Name: "Bash", Arguments: args}); dec == PolicyAllow {
+				t.Fatalf("expected %q to be blocked, got PolicyAllow", cmd)
+			}
+		}
+	})
+
+	t.Run("SessionRememberApprover nil inner does not panic", func(t *testing.T) {
+		a := NewSessionRememberApprover(nil)
+		ok, err := a.Approve(ctx, ApprovalRequest{Call: ToolCall{Name: "tool"}})
+		if err != nil || ok {
+			t.Fatalf("got (%v, %v), want (false, nil)", ok, err)
+		}
+	})
+}

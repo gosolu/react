@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"strings"
 	"testing"
 
@@ -122,5 +124,66 @@ data: <html>502 Bad Gateway</html>
 	}
 	if !strings.Contains(errFound.Error(), "invalid json") {
 		t.Fatalf("expected 'invalid json' in error, got %v", errFound)
+	}
+}
+
+func TestBuildChatCompletionsStrictSchemaOptionalFields(t *testing.T) {
+	type Nested struct {
+		Note string `json:"note,omitempty"`
+	}
+	type Resp struct {
+		Answer   string  `json:"answer"`
+		Hint     *string `json:"hint"`
+		Priority string  `json:"priority,omitempty" enum:"low,high" desc:"priority level"`
+		Nested   Nested  `json:"nested,omitempty"`
+	}
+	strict := true
+	body := BuildChatCompletionsRequestBody(&react.Request{
+		Model:    "gpt-4o",
+		Messages: []react.Message{react.UserText("hi")},
+		ResponseFormat: &react.ResponseFormat{
+			Type:   "json_schema",
+			Name:   "Resp",
+			Schema: react.SchemaFor[Resp](),
+			Strict: &strict,
+		},
+	}, false)
+
+	rf := body["response_format"].(map[string]any)
+	js := rf["json_schema"].(map[string]any)
+	schema := js["schema"].(map[string]any)
+	if schema["additionalProperties"] != false {
+		t.Fatalf("expected additionalProperties: false, got %+v", schema)
+	}
+	reqFields := schema["required"].([]string)
+	for _, want := range []string{"answer", "hint", "priority", "nested"} {
+		if !slices.Contains(reqFields, want) {
+			t.Fatalf("expected %q in strict required list %v", want, reqFields)
+		}
+	}
+	props := schema["properties"].(map[string]any)
+	hint := props["hint"].(map[string]any)
+	hintTypes, ok := hint["type"].([]any)
+	if !ok || !slices.Contains(hintTypes, any("null")) {
+		t.Fatalf("expected optional hint to be nullable, got %+v", hint)
+	}
+	prio := props["priority"].(map[string]any)
+	if _, ok := prio["anyOf"].([]any); !ok {
+		t.Fatalf("expected optional enum priority to wrap in anyOf with null, got %+v", prio)
+	}
+	nested := props["nested"].(map[string]any)
+	if nested["additionalProperties"] != false {
+		t.Fatalf("expected nested object additionalProperties: false, got %+v", nested)
+	}
+}
+
+func TestParseChatCompletionsEmptyArguments(t *testing.T) {
+	payload := `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"c1","function":{"name":"ping","arguments":""}}]},"finish_reason":"tool_calls"}]}`
+	resp, err := ParseChatCompletionsResponse(strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if string(resp.Message.ToolCalls[0].Arguments) != "{}" || !json.Valid(resp.Message.ToolCalls[0].Arguments) {
+		t.Fatalf("expected valid empty JSON object arguments, got %q", string(resp.Message.ToolCalls[0].Arguments))
 	}
 }

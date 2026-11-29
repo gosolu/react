@@ -2,6 +2,7 @@ package tests
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"iter"
 	"strings"
@@ -610,4 +611,389 @@ func TestMessagePersistenceOnErrorPath(t *testing.T) {
 	if history[0].Role != react.RoleUser || history[0].Text() != "Hello, remember me!" {
 		t.Fatalf("persisted message does not match user input: %+v", history[0])
 	}
+}
+
+func TestParentMaxDepthEnforcedOnSubagents(t *testing.T) {
+	// Grandchild and child use default maxDepth (3), while parent restricts maxDepth=1.
+	grandchild, err := react.New(
+		react.WithName("grandchild"),
+		react.WithProvider(mock.New(mock.Text("too deep"))),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := react.New(
+		react.WithName("child"),
+		react.WithProvider(mock.New(
+			mock.ToolCalls("", mock.Call("call_grandchild", `{"task":"nested"}`)),
+			mock.Text("child finished"),
+		)),
+		react.WithTools(grandchild.AsTool("call_grandchild", "delegate to grandchild")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := react.New(
+		react.WithName("parent"),
+		react.WithMaxDepth(1),
+		react.WithProvider(mock.New(
+			mock.ToolCalls("", mock.Call("call_child", `{"task":"work"}`)),
+			mock.Text("parent done"),
+		)),
+		react.WithTools(child.AsTool("call_child", "delegate to child")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var grandchildToolErr string
+	_, err = parent.Run(context.Background(), "", "go", react.WithEventHandler(func(ev react.Event) {
+		if ev.Type == react.EventToolResult && ev.ToolCall != nil && ev.ToolCall.Name == "call_grandchild" {
+			grandchildToolErr = ev.ToolResult.Text()
+		}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(grandchildToolErr, react.ErrMaxDepth.Error()) {
+		t.Fatalf("expected grandchild call to hit ErrMaxDepth due to parent WithMaxDepth(1), got: %q", grandchildToolErr)
+	}
+
+	// Parent WithMaxDepth(0) must block even depth-1 child.
+	zeroParent, err := react.New(
+		react.WithName("zero"),
+		react.WithMaxDepth(0),
+		react.WithProvider(mock.New(
+			mock.ToolCalls("", mock.Call("call_child", `{"task":"work"}`)),
+			mock.Text("done"),
+		)),
+		react.WithTools(grandchild.AsTool("call_child", "delegate")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var childToolErr string
+	_, err = zeroParent.Run(context.Background(), "", "go", react.WithEventHandler(func(ev react.Event) {
+		if ev.Type == react.EventToolResult && ev.ToolCall != nil && ev.ToolCall.Name == "call_child" {
+			childToolErr = ev.ToolResult.Text()
+		}
+	}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(childToolErr, react.ErrMaxDepth.Error()) {
+		t.Fatalf("expected child call to hit ErrMaxDepth under WithMaxDepth(0), got: %q", childToolErr)
+	}
+}
+
+func TestSubagentStreamingPropagationAndEmptyNameIdentity(t *testing.T) {
+	childProv := mock.New(mock.Text("streamed child"))
+	childProv.ChunkSize = 3
+	// Use empty name to also verify parent does not clobber sub-agent Depth/RunID.
+	child, err := react.New(
+		react.WithName(""),
+		react.WithProvider(childProv),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parent, err := react.New(
+		react.WithName("parent"),
+		react.WithProvider(mock.New(
+			mock.ToolCalls("", mock.Call("sub", `{"task":"stream please"}`)),
+			mock.Text("parent ok"),
+		)),
+		react.WithTools(child.AsTool("sub", "delegate")),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var childDeltas strings.Builder
+	var childDepth int
+	for ev, err := range parent.Stream(context.Background(), "", "go") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Type == react.EventTextDelta && ev.Depth > 0 {
+			childDeltas.WriteString(ev.Text)
+			childDepth = ev.Depth
+		}
+	}
+	if childDepth != 1 || childDeltas.String() != "streamed child" {
+		t.Fatalf("expected streamed subagent text at depth 1, got depth=%d text=%q", childDepth, childDeltas.String())
+	}
+}
+
+func TestWithToolTimeoutUnblocksUncooperativeTool(t *testing.T) {
+	block := make(chan struct{})
+	defer close(block)
+
+	hungTool := react.NewTool("hung", "ignores ctx", func(context.Context, struct{}) (string, error) {
+		<-block
+		return "unreachable", nil
+	})
+	p := mock.New(
+		mock.ToolCalls("", mock.Call("hung", `{}`)),
+		mock.Text("recovered"),
+	)
+	a, err := react.New(
+		react.WithProvider(p),
+		react.WithTools(hungTool),
+		react.WithToolTimeout(30*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	res, err := a.Run(context.Background(), "", "go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if time.Since(start) > 500*time.Millisecond {
+		t.Fatalf("WithToolTimeout blocked too long: %v", time.Since(start))
+	}
+	if !strings.Contains(res.Messages[2].Text(), "timed out") {
+		t.Fatalf("expected timeout tool result, got %q", res.Messages[2].Text())
+	}
+}
+
+type eagerArgsStreamProvider struct{}
+
+func (eagerArgsStreamProvider) Name() string { return "eager-args" }
+func (eagerArgsStreamProvider) Generate(context.Context, *react.Request) (*react.Response, error) {
+	return &react.Response{Message: react.AssistantText("unused")}, nil
+}
+func (eagerArgsStreamProvider) Stream(_ context.Context, req *react.Request) iter.Seq2[react.StreamEvent, error] {
+	return func(yield func(react.StreamEvent, error) bool) {
+		for _, m := range req.Messages {
+			if m.Role == react.RoleTool {
+				if !yield(react.StreamEvent{Type: react.StreamTextDelta, Text: "done"}, nil) {
+					return
+				}
+				yield(react.StreamEvent{Type: react.StreamDone, StopReason: react.StopEnd}, nil)
+				return
+			}
+		}
+		if !yield(react.StreamEvent{
+			Type:       react.StreamToolCallStart,
+			Index:      0,
+			ToolCallID: "c1",
+			ToolName:   "add",
+			ArgsDelta:  `{"a":1,"b":2}`,
+		}, nil) {
+			return
+		}
+		yield(react.StreamEvent{Type: react.StreamDone, StopReason: react.StopToolCall}, nil)
+	}
+}
+
+func TestStreamToolCallStartArgsDeltaEmitsDeltaEvent(t *testing.T) {
+	add, _ := setupTestTools()
+	a, err := react.New(
+		react.WithProvider(eagerArgsStreamProvider{}),
+		react.WithTools(add),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var deltaText string
+	for ev, err := range a.Stream(context.Background(), "", "hi") {
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ev.Type == react.EventToolCallDelta {
+			deltaText += ev.Text
+		}
+	}
+	if deltaText != `{"a":1,"b":2}` {
+		t.Fatalf("expected EventToolCallDelta with initial ArgsDelta, got %q", deltaText)
+	}
+}
+
+func TestEventTurnEndSymmetryAndEventErrorMetadata(t *testing.T) {
+	p := mock.New(mock.Error(errors.New("upstream down")))
+	a, err := react.New(react.WithProvider(p))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var turnStarts, turnEnds int
+	var handlerErrEv *react.Event
+	_, err = a.Run(context.Background(), "", "hi", react.WithEventHandler(func(ev react.Event) {
+		switch ev.Type {
+		case react.EventTurnStart:
+			turnStarts++
+		case react.EventTurnEnd:
+			turnEnds++
+		case react.EventError:
+			cp := ev
+			handlerErrEv = &cp
+		}
+	}))
+	if err == nil {
+		t.Fatal("expected error")
+	}
+	if turnStarts != 1 || turnEnds != 1 {
+		t.Fatalf("expected paired TurnStart/TurnEnd on error, got starts=%d ends=%d", turnStarts, turnEnds)
+	}
+	if handlerErrEv == nil || handlerErrEv.RunID == "" || handlerErrEv.Turn != 1 {
+		t.Fatalf("expected EventError with RunID & Turn in Run handler, got %+v", handlerErrEv)
+	}
+
+	// Stream mode: yielded EventError must carry RunID and Turn
+	p2 := mock.New(mock.Error(errors.New("stream boom")))
+	a2, err := react.New(react.WithProvider(p2))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var streamErrEv react.Event
+	for ev, serr := range a2.Stream(context.Background(), "", "hi") {
+		if serr != nil {
+			streamErrEv = ev
+			break
+		}
+	}
+	if streamErrEv.Type != react.EventError || streamErrEv.RunID == "" || streamErrEv.Turn != 1 {
+		t.Fatalf("expected Stream EventError with RunID & Turn, got %+v", streamErrEv)
+	}
+}
+
+func TestWithRunToolsValidationExtraAndNestedRedaction(t *testing.T) {
+	add, _ := setupTestTools()
+	var capturedExtra map[string]any
+	p := mock.NewFunc(func(_ context.Context, req *react.Request) (*react.Response, error) {
+		capturedExtra = req.Extra
+		for _, m := range req.Messages {
+			if m.Role == react.RoleTool {
+				return &react.Response{Message: react.AssistantText("ok"), StopReason: react.StopEnd}, nil
+			}
+		}
+		return &react.Response{
+			Message: react.Message{
+				Role: react.RoleAssistant,
+				ToolCalls: []react.ToolCall{
+					mock.Call("nested_tool", `{"headers":{"Authorization":"Bearer topsecret"},"items":[{"password":"pw1"}]}`),
+				},
+			},
+			StopReason: react.StopToolCall,
+		}, nil
+	})
+
+	nestedTool := react.NewTool("nested_tool", "nested args", func(_ context.Context, _ map[string]any) (react.ToolResult, error) {
+		return react.ToolResult{Content: []react.Part{
+			react.TextPart(strings.Repeat("a", 20)),
+			react.TextPart(strings.Repeat("b", 20)),
+		}}, nil
+	})
+
+	var rewriteText string
+	var toolResultArgs string
+	a, err := react.New(
+		react.WithProvider(p),
+		react.WithTools(add, nestedTool),
+		react.WithMaxToolOutput(25),
+		react.WithExtra(map[string]any{"k1": "agent", "k2": "agent"}),
+		react.WithHooks(react.Hooks{
+			BeforeTool: func(_ context.Context, _ *react.RunContext, call *react.ToolCall) (react.HookDecision, error) {
+				return react.HookDecision{
+					Action:           react.HookContinue,
+					UpdatedArguments: json.RawMessage(`{"headers":{"Authorization":"Bearer updatedsecret"},"items":[{"password":"pw2"}]}`),
+				}, nil
+			},
+			OnEvent: func(_ context.Context, ev react.Event) {
+				if ev.Type == react.EventToolCallRewritten {
+					rewriteText = ev.Text
+				}
+				if ev.Type == react.EventToolResult && ev.ToolCall != nil {
+					toolResultArgs = string(ev.ToolCall.Arguments)
+				}
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Duplicate run tool must return an error instead of being silently dropped.
+	if _, err := a.Run(context.Background(), "", "hi", react.WithRunTools(add)); err == nil {
+		t.Fatal("expected error for duplicate WithRunTools")
+	}
+	// Invalid run ResponseFormat must return an error.
+	if _, err := a.Run(context.Background(), "", "hi", react.WithRunResponseFormat(react.ResponseFormat{Type: "json_schema"})); err == nil {
+		t.Fatal("expected error for json_schema without schema")
+	}
+
+	res, err := a.Run(context.Background(), "", "run", react.WithRunExtra(map[string]any{"k2": "run", "k3": "run"}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if capturedExtra["k1"] != "agent" || capturedExtra["k2"] != "run" || capturedExtra["k3"] != "run" {
+		t.Fatalf("unexpected merged Extra: %+v", capturedExtra)
+	}
+	if strings.Contains(rewriteText, "topsecret") || strings.Contains(rewriteText, "updatedsecret") ||
+		strings.Contains(rewriteText, "pw1") || strings.Contains(rewriteText, "pw2") {
+		t.Fatalf("nested secrets leaked in rewrite event: %q", rewriteText)
+	}
+	if !strings.Contains(toolResultArgs, "updatedsecret") {
+		t.Fatalf("expected EventToolResult to carry rewritten call arguments, got %q", toolResultArgs)
+	}
+	// Multi-part tool output total bytes must be capped across all parts (20 + 20 > 25).
+	toolText := res.Messages[2].Text()
+	if !strings.Contains(toolText, "output truncated") {
+		t.Fatalf("expected multi-part tool output to be truncated at total limit 25, got %q", toolText)
+	}
+}
+
+func TestFinalizeRepairsOrphanToolCallsPerID(t *testing.T) {
+	store := react.NewInMemory()
+	p := mock.New(
+		mock.ToolCalls("",
+			react.ToolCall{ID: "tc_1", Name: "ok_tool", Arguments: json.RawMessage(`{}`)},
+			react.ToolCall{ID: "tc_2", Name: "ok_tool", Arguments: json.RawMessage(`{}`)},
+		),
+	)
+	okTool := react.NewTool("ok_tool", "ok", func(context.Context, struct{}) (string, error) {
+		return "ok", nil
+	})
+	a, err := react.New(
+		react.WithProvider(p),
+		react.WithStore(store),
+		react.WithTools(okTool),
+		react.WithHooks(react.Hooks{
+			OnEvent: func(_ context.Context, ev react.Event) {
+				// Panic right after assistant message is added to pending, before tools execute.
+				if ev.Type == react.EventToolCallReady {
+					panic("interrupt before tool execution")
+				}
+			},
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := a.Run(context.Background(), "orphan-sess", "go")
+	if err == nil {
+		t.Fatal("expected recovered panic error")
+	}
+	// Both tc_1 and tc_2 must be repaired in BOTH store and res.Messages.
+	hist, _ := store.Load(context.Background(), "orphan-sess")
+	checkRepaired := func(label string, msgs []react.Message) {
+		t.Helper()
+		seen := map[string]bool{}
+		for _, m := range msgs {
+			if m.Role == react.RoleTool {
+				seen[m.ToolCallID] = true
+			}
+		}
+		if !seen["tc_1"] || !seen["tc_2"] {
+			t.Fatalf("%s missing repaired tool results: %+v", label, msgs)
+		}
+	}
+	checkRepaired("store", hist)
+	checkRepaired("result.Messages", res.Messages)
 }

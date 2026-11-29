@@ -113,8 +113,8 @@ func matchRules(patterns []string, s ToolSpec, c ToolCall) bool {
 
 // shellBlockedChars defines characters prohibited in shell commands to prevent
 // command chaining, redirection, parameter/command expansion, quoting bypasses,
-// subshell spawning, globbing, history expansion, and newline-separated command execution.
-const shellBlockedChars = ";|&><$`\n\r\"'\\(){}*?!"
+// subshell spawning, globbing, tilde/comment/history expansion, and newline-separated execution.
+const shellBlockedChars = ";|&><$`\n\r\"'\\(){}*?![]~#"
 
 func isShellTool(name string) bool {
 	switch strings.ToLower(name) {
@@ -245,16 +245,18 @@ func matchStructuredArgs(argPattern string, argMap map[string]any) bool {
 	if field, valPat, ok := strings.Cut(argPattern, ":"); ok {
 		field = strings.TrimSpace(field)
 		valPat = strings.TrimSpace(valPat)
-		if val, exists := argMap[field]; exists {
-			if valPat == "*" || valPat == "" {
-				return true
+		if isFieldSelector(field, valPat) {
+			if val, exists := argMap[field]; exists {
+				if valPat == "*" || valPat == "" {
+					return true
+				}
+				strVal := fmt.Sprint(val)
+				if matchGlob(valPat, strVal) {
+					return true
+				}
 			}
-			strVal := fmt.Sprint(val)
-			if matchGlob(valPat, strVal) {
-				return true
-			}
+			return false
 		}
-		return false
 	}
 
 	// For unscoped patterns without a field name (e.g. "write_file(/tmp/*)"):
@@ -297,6 +299,31 @@ func matchStructuredArgs(argPattern string, argMap map[string]any) bool {
 	return hasString
 }
 
+// isFieldSelector distinguishes "field:pattern" selectors from URL schemes
+// (e.g. "https://example.com/*") and Windows drive letters (e.g. "C:\Users\*").
+func isFieldSelector(field, valPat string) bool {
+	if field == "" {
+		return false
+	}
+	if strings.HasPrefix(valPat, "//") {
+		return false
+	}
+	if len(field) == 1 && (strings.HasPrefix(valPat, "\\") || strings.HasPrefix(valPat, "/")) {
+		return false
+	}
+	for i, r := range field {
+		isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_'
+		isDigitOrDash := (r >= '0' && r <= '9') || r == '-'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if i > 0 && !isLetter && !isDigitOrDash {
+			return false
+		}
+	}
+	return true
+}
+
 func match(patterns []string, name string) bool {
 	for _, p := range patterns {
 		if matchGlob(p, name) {
@@ -314,10 +341,20 @@ func cleanPath(p string) string {
 	hasDoubleStar := strings.HasSuffix(p, "/**")
 	hasSingleStar := strings.HasSuffix(p, "/*")
 	cleaned := path.Clean(p)
-	if hasDoubleStar && !strings.HasSuffix(cleaned, "/**") {
-		cleaned = strings.TrimSuffix(cleaned, "/*") + "/**"
-	} else if hasSingleStar && !strings.HasSuffix(cleaned, "/*") && !strings.HasSuffix(cleaned, "/**") {
-		cleaned = cleaned + "/*"
+	if hasDoubleStar {
+		if cleaned == "**" || cleaned == "." {
+			return "**"
+		}
+		if !strings.HasSuffix(cleaned, "/**") {
+			cleaned = strings.TrimSuffix(cleaned, "/*") + "/**"
+		}
+	} else if hasSingleStar {
+		if cleaned == "*" || cleaned == "." {
+			return "*"
+		}
+		if !strings.HasSuffix(cleaned, "/*") && !strings.HasSuffix(cleaned, "/**") {
+			cleaned += "/*"
+		}
 	}
 	return cleaned
 }
@@ -422,6 +459,9 @@ func (a *SessionRememberApprover) Approve(ctx context.Context, req ApprovalReque
 	}
 	a.mu.RUnlock()
 
+	if a.inner == nil {
+		return false, nil
+	}
 	ok, err := a.inner.Approve(ctx, req)
 	if err != nil || !ok {
 		return false, err

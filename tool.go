@@ -5,6 +5,7 @@ package react
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 )
 
@@ -74,6 +75,9 @@ type funcTool struct {
 
 func (t *funcTool) Spec() ToolSpec { return t.spec }
 func (t *funcTool) Call(ctx context.Context, args json.RawMessage) (ToolResult, error) {
+	if t.fn == nil {
+		return ToolResult{}, fmt.Errorf("tool %q has nil handler", t.spec.Name)
+	}
 	return t.fn(ctx, args)
 }
 

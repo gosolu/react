@@ -2,6 +2,7 @@ package react
 
 import (
 	"encoding/json"
+	"maps"
 	"reflect"
 	"time"
 )
@@ -37,6 +38,7 @@ type config struct {
 	maxToolOutput     int
 	persistCompaction bool
 	responseFormat    *ResponseFormat
+	extra             map[string]any
 }
 
 // WithName sets the agent name (shown in events; default "agent").
@@ -165,6 +167,19 @@ func WithResponseSchema[T any](name, description string) Option {
 	return WithResponseFormat(schemaResponseFormat[T](name, description))
 }
 
+// WithExtra sets default provider-specific request fields merged into Request.Extra.
+func WithExtra(extra map[string]any) Option {
+	return func(c *config) {
+		if len(extra) == 0 {
+			return
+		}
+		if c.extra == nil {
+			c.extra = make(map[string]any, len(extra))
+		}
+		maps.Copy(c.extra, extra)
+	}
+}
+
 // RunOption customises a single run.
 type RunOption func(*runConfig)
 
@@ -176,6 +191,7 @@ type runConfig struct {
 	tools          []Tool
 	onEvent        func(Event)
 	responseFormat *ResponseFormat
+	extra          map[string]any
 }
 
 // WithInputParts appends extra content (e.g. images) to the user message.
@@ -217,6 +233,20 @@ func WithJSONObject() RunOption {
 	return WithRunResponseFormat(ResponseFormat{Type: "json_object"})
 }
 
+// WithRunExtra sets provider-specific request fields merged into Request.Extra for this run,
+// overriding any matching keys from WithExtra.
+func WithRunExtra(extra map[string]any) RunOption {
+	return func(r *runConfig) {
+		if len(extra) == 0 {
+			return
+		}
+		if r.extra == nil {
+			r.extra = make(map[string]any, len(extra))
+		}
+		maps.Copy(r.extra, extra)
+	}
+}
+
 func schemaResponseFormat[T any](name, description string) ResponseFormat {
 	if name == "" {
 		t := reflect.TypeFor[T]()
@@ -233,7 +263,7 @@ func schemaResponseFormat[T any](name, description string) ResponseFormat {
 		Type:        "json_schema",
 		Name:        name,
 		Description: description,
-		Schema:       append(json.RawMessage(nil), SchemaFor[T]()...),
+		Schema:      append(json.RawMessage(nil), SchemaFor[T]()...),
 		Strict:      &strict,
 	}
 }

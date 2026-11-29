@@ -7,6 +7,7 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"slices"
 	"strings"
 
 	"github.com/gosolu/react"
@@ -150,7 +151,7 @@ func buildChatResponseFormat(rf *react.ResponseFormat) map[string]any {
 		var schema map[string]any
 		if json.Unmarshal(rf.Schema, &schema) == nil {
 			if rf.Strict != nil && *rf.Strict {
-				ensureAdditionalPropertiesFalse(schema)
+				NormalizeStrictSchema(schema, true)
 			}
 			js["schema"] = schema
 		} else {
@@ -167,22 +168,141 @@ func buildChatResponseFormat(rf *react.ResponseFormat) map[string]any {
 	return map[string]any{"type": typ}
 }
 
-func ensureAdditionalPropertiesFalse(m map[string]any) {
-	if m["type"] == "object" {
+// NormalizeStrictSchema recursively normalizes a JSON Schema object for strict
+// structured output mode: it sets additionalProperties: false on every object
+// schema (including nested properties, items, combinators, and $defs/definitions).
+// When requireAll is true (required by OpenAI strict mode), any property not
+// already in required is converted to a nullable schema and added to required.
+func NormalizeStrictSchema(m map[string]any, requireAll bool) {
+	if m == nil {
+		return
+	}
+	if isObjectSchema(m) {
 		if _, exists := m["additionalProperties"]; !exists {
 			m["additionalProperties"] = false
 		}
 	}
 	if props, ok := m["properties"].(map[string]any); ok {
-		for _, v := range props {
-			if sub, ok := v.(map[string]any); ok {
-				ensureAdditionalPropertiesFalse(sub)
+		reqSet := make(map[string]bool)
+		reqList := make([]string, 0, len(props))
+		switch existing := m["required"].(type) {
+		case []any:
+			for _, item := range existing {
+				if s, ok := item.(string); ok && !reqSet[s] {
+					reqSet[s] = true
+					reqList = append(reqList, s)
+				}
 			}
+		case []string:
+			for _, s := range existing {
+				if !reqSet[s] {
+					reqSet[s] = true
+					reqList = append(reqList, s)
+				}
+			}
+		}
+
+		keys := make([]string, 0, len(props))
+		for k := range props {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+
+		for _, k := range keys {
+			sub, ok := props[k].(map[string]any)
+			if !ok {
+				continue
+			}
+			NormalizeStrictSchema(sub, requireAll)
+			if requireAll && !reqSet[k] {
+				props[k] = makeNullableSchema(sub)
+				reqSet[k] = true
+				reqList = append(reqList, k)
+			}
+		}
+		if requireAll {
+			m["required"] = reqList
 		}
 	}
 	if items, ok := m["items"].(map[string]any); ok {
-		ensureAdditionalPropertiesFalse(items)
+		NormalizeStrictSchema(items, requireAll)
 	}
+	for _, key := range []string{"anyOf", "oneOf", "allOf"} {
+		if arr, ok := m[key].([]any); ok {
+			for _, item := range arr {
+				if sub, ok := item.(map[string]any); ok {
+					NormalizeStrictSchema(sub, requireAll)
+				}
+			}
+		}
+	}
+	for _, key := range []string{"$defs", "definitions"} {
+		if defs, ok := m[key].(map[string]any); ok {
+			for _, v := range defs {
+				if sub, ok := v.(map[string]any); ok {
+					NormalizeStrictSchema(sub, requireAll)
+				}
+			}
+		}
+	}
+}
+
+func isObjectSchema(m map[string]any) bool {
+	switch typ := m["type"].(type) {
+	case string:
+		return typ == "object"
+	case []any:
+		for _, t := range typ {
+			if t == "object" {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func makeNullableSchema(sub map[string]any) map[string]any {
+	if sub == nil {
+		return nil
+	}
+	if _, hasRef := sub["$ref"]; hasRef {
+		return map[string]any{
+			"anyOf": []any{sub, map[string]any{"type": "null"}},
+		}
+	}
+	if anyOf, ok := sub["anyOf"].([]any); ok {
+		for _, item := range anyOf {
+			if m, ok := item.(map[string]any); ok && m["type"] == "null" {
+				return sub
+			}
+		}
+		sub["anyOf"] = append(anyOf, map[string]any{"type": "null"})
+		return sub
+	}
+	if _, hasEnum := sub["enum"]; hasEnum {
+		out := map[string]any{
+			"anyOf": []any{sub, map[string]any{"type": "null"}},
+		}
+		if desc, ok := sub["description"]; ok {
+			out["description"] = desc
+			delete(sub, "description")
+		}
+		return out
+	}
+	switch typ := sub["type"].(type) {
+	case string:
+		if typ != "" && typ != "null" {
+			sub["type"] = []any{typ, "null"}
+		}
+	case []any:
+		for _, t := range typ {
+			if t == "null" {
+				return sub
+			}
+		}
+		sub["type"] = append(typ, "null")
+	}
+	return sub
 }
 
 func buildChatContent(m react.Message) any {
@@ -322,10 +442,14 @@ func ParseChatCompletionsResponse(r io.Reader) (*react.Response, error) {
 		msg.Content = []react.Part{react.TextPart(choice.Message.Content)}
 	}
 	for _, tc := range choice.Message.ToolCalls {
+		args := strings.TrimSpace(tc.Function.Arguments)
+		if args == "" {
+			args = "{}"
+		}
 		msg.ToolCalls = append(msg.ToolCalls, react.ToolCall{
 			ID:               tc.ID,
 			Name:             tc.Function.Name,
-			Arguments:        json.RawMessage(tc.Function.Arguments),
+			Arguments:        json.RawMessage(args),
 			ThoughtSignature: tc.ExtraContent.thoughtSignature(),
 		})
 	}
@@ -402,6 +526,9 @@ func StreamChatCompletionsEvents(ctx context.Context, events iter.Seq2[SSEEvent,
 				idx := tc.Index
 				sig := tc.ExtraContent.thoughtSignature()
 				if !seenTools[idx] {
+					if tc.ID == "" && tc.Function.Name == "" && tc.Function.Arguments == "" && sig == "" {
+						continue
+					}
 					seenTools[idx] = true
 					if !yield(react.StreamEvent{
 						Type:       react.StreamToolCallStart,

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"regexp"
 	"runtime/debug"
 	"slices"
@@ -27,11 +28,38 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		return nil, ErrAgentClosed
 	}
 	depth := depthFrom(ctx)
-	if depth > a.cfg.maxDepth {
+	effectiveMaxDepth := a.cfg.maxDepth
+	if parentMax, ok := maxDepthFrom(ctx); ok && parentMax < effectiveMaxDepth {
+		effectiveMaxDepth = parentMax
+	}
+	if depth > effectiveMaxDepth {
 		return nil, ErrMaxDepth
 	}
 	if strings.TrimSpace(input) == "" && len(rcfg.parts) == 0 {
 		return nil, errors.New("agent: empty input")
+	}
+	if err := validateResponseFormat(rcfg.responseFormat); err != nil {
+		return nil, err
+	}
+	activeReg := a.registry
+	if len(rcfg.tools) > 0 {
+		activeReg = NewToolRegistry()
+		for _, t := range a.registry.List() {
+			if err := activeReg.Register(t); err != nil {
+				return nil, err
+			}
+		}
+		for _, t := range rcfg.tools {
+			if t == nil {
+				return nil, errors.New("agent: run tool is nil")
+			}
+			if err := validateToolSpec(t.Spec()); err != nil {
+				return nil, err
+			}
+			if err := activeReg.Register(t); err != nil {
+				return nil, fmt.Errorf("agent: run tool: %w", err)
+			}
+		}
 	}
 
 	if sessionID != "" {
@@ -50,8 +78,16 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 
 	rc := &RunContext{AgentName: a.cfg.name, SessionID: sessionID, RunID: newID(), Depth: depth}
 	var emitMu sync.Mutex
+	notifyObservers := func(ev Event) {
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		a.hooks.Event(ctx, ev)
+		if rcfg.onEvent != nil {
+			rcfg.onEvent(ev)
+		}
+	}
 	emit := func(ev Event) bool {
-		if ev.Agent == "" { // events forwarded from sub-agents keep their identity
+		if ev.RunID == "" { // events forwarded from sub-agents keep their identity
 			ev.Agent, ev.Depth, ev.RunID = rc.AgentName, rc.Depth, rc.RunID
 			if ev.Turn == 0 {
 				ev.Turn = rc.Turn
@@ -69,40 +105,57 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 	ctx = WithRunContext(ctx, rc)
 	ctx = withHooks(ctx, a.hooks)
 	ctx = context.WithValue(ctx, depthKey{}, depth)
+	ctx = withMaxDepth(ctx, effectiveMaxDepth)
+	ctx = withStreamMode(ctx, stream)
 	ctx = context.WithValue(ctx, emitterKey{}, emitFunc(emit))
 
 	var pending []Message
 	var flush func() error
 	finalized := false
+	inTurn := false
 	finalize := func() {
-		if result == nil || finalized {
+		if finalized {
 			return
 		}
 		finalized = true
-		if flush != nil && sessionID != "" && len(pending) > 0 {
-			// Ensure any assistant message with tool calls has matching tool results before persisting.
+		if inTurn {
+			inTurn = false
+			emit(Event{Type: EventTurnEnd})
+		}
+		if result == nil {
+			return
+		}
+		if len(pending) > 0 {
+			// Ensure every assistant tool call in pending has a matching tool result before persisting.
+			presentToolIDs := make(map[string]bool)
+			for _, p := range pending {
+				if p.Role == RoleTool && p.ToolCallID != "" {
+					presentToolIDs[p.ToolCallID] = true
+				}
+			}
+			var repaired []Message
 			for _, m := range pending {
 				if m.Role == RoleAssistant && len(m.ToolCalls) > 0 {
-					hasResults := false
-					for _, p := range pending {
-						if p.Role == RoleTool {
-							hasResults = true
-							break
-						}
+					reason := "interrupted"
+					if err != nil {
+						reason = err.Error()
 					}
-					if !hasResults {
-						reason := "interrupted"
-						if err != nil {
-							reason = err.Error()
-						}
-						for _, tc := range m.ToolCalls {
-							pending = append(pending, ToolResultMessage(tc.ID, tc.Name, []Part{TextPart("Error: tool execution interrupted: " + reason)}, true))
+					for _, tc := range m.ToolCalls {
+						if !presentToolIDs[tc.ID] {
+							presentToolIDs[tc.ID] = true
+							repaired = append(repaired, ToolResultMessage(tc.ID, tc.Name, []Part{TextPart("Error: tool execution interrupted: " + reason)}, true))
 						}
 					}
 				}
 			}
-			if ferr := flush(); ferr != nil && err == nil {
-				err = ferr
+			if len(repaired) > 0 {
+				pending = append(pending, repaired...)
+				result.Messages = append(result.Messages, repaired...)
+			}
+			if flush != nil && sessionID != "" {
+				if ferr := flush(); ferr != nil && err == nil {
+					err = ferr
+				}
 			}
 		}
 		result.RunID = rc.RunID
@@ -131,6 +184,14 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			}
 		}()
 		if err != nil {
+			notifyObservers(Event{
+				Type:  EventError,
+				Agent: rc.AgentName,
+				RunID: rc.RunID,
+				Depth: rc.Depth,
+				Turn:  rc.Turn,
+				Err:   err,
+			})
 			a.hooks.StopFailure(ctx, rc, err)
 		}
 		a.hooks.RunEnd(ctx, rc, err)
@@ -197,16 +258,6 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 	if rcfg.model != "" {
 		model = rcfg.model
 	}
-	activeReg := a.registry
-	if len(rcfg.tools) > 0 {
-		activeReg = NewToolRegistry()
-		for _, t := range a.registry.List() {
-			_ = activeReg.Register(t)
-		}
-		for _, t := range rcfg.tools {
-			_ = activeReg.Register(t)
-		}
-	}
 	specs := activeReg.Specs()
 
 	emit(Event{Type: EventRunStart})
@@ -219,11 +270,13 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		}
 		rc.Turn = turn
 		result.Turns = turn
+		inTurn = true
 		emit(Event{Type: EventTurnStart})
 
 		if limit := rb.precheck(); limit != "" {
 			result.StopReason = StopBudgetExceeded
 			err = budgetError(limit)
+			inTurn = false
 			emit(Event{Type: EventTurnEnd})
 			break
 		}
@@ -254,11 +307,17 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 				b.WriteString("\n")
 			}
 			b.WriteString("</system-reminder>")
-			msgs = append(msgs, UserText(b.String()))
+			msgs = append(slices.Clone(msgs), UserText(b.String()))
 		}
 		respFmt := a.cfg.responseFormat
 		if rcfg.responseFormat != nil {
 			respFmt = rcfg.responseFormat
+		}
+		var extra map[string]any
+		if len(a.cfg.extra) > 0 || len(rcfg.extra) > 0 {
+			extra = make(map[string]any, len(a.cfg.extra)+len(rcfg.extra))
+			maps.Copy(extra, a.cfg.extra)
+			maps.Copy(extra, rcfg.extra)
 		}
 		req := &Request{
 			Model:          model,
@@ -268,6 +327,7 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			MaxTokens:      a.cfg.maxTokens,
 			Temperature:    a.cfg.temperature,
 			ResponseFormat: respFmt,
+			Extra:          extra,
 		}
 		// A forced tool choice applies to the first turn only, otherwise the
 		// model could never produce a final answer.
@@ -280,12 +340,14 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		if limit := rb.checkRequestTokens(estimateRequestTokens(req)); limit != "" {
 			result.StopReason = StopBudgetExceeded
 			err = budgetError(limit)
+			inTurn = false
 			emit(Event{Type: EventTurnEnd})
 			break
 		}
 		if limit := rb.reserveModelCall(); limit != "" {
 			result.StopReason = StopBudgetExceeded
 			err = budgetError(limit)
+			inTurn = false
 			emit(Event{Type: EventTurnEnd})
 			break
 		}
@@ -297,6 +359,7 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			callCtx, modelCancel = context.WithTimeout(ctx, a.cfg.modelTimeout)
 		}
 		resp, merr := a.callModel(callCtx, req, stream, emit)
+		modelTimedOut := a.cfg.modelTimeout > 0 && errors.Is(callCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
 		if modelCancel != nil {
 			modelCancel()
 		}
@@ -305,12 +368,14 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			if rb.wallExpired() {
 				result.StopReason = StopBudgetExceeded
 				err = budgetError(BudgetWallTime)
+				inTurn = false
 				emit(Event{Type: EventTurnEnd})
 				break
 			}
-			if errors.Is(merr, context.DeadlineExceeded) && ctx.Err() == nil {
+			if modelTimedOut || (errors.Is(merr, context.DeadlineExceeded) && ctx.Err() == nil) {
 				result.StopReason = StopTimeout
 				err = fmt.Errorf("agent: model call: %w", ErrModelTimeout)
+				inTurn = false
 				emit(Event{Type: EventTurnEnd})
 				break
 			}
@@ -346,6 +411,7 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		}
 		if limit := rb.exceeded(); limit != "" {
 			if len(msg.ToolCalls) == 0 {
+				inTurn = false
 				emit(Event{Type: EventTurnEnd})
 				result.StopReason = StopBudgetExceeded
 				err = budgetError(limit)
@@ -357,6 +423,7 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			if ferr := flush(); ferr != nil {
 				return result, ferr
 			}
+			inTurn = false
 			emit(Event{Type: EventTurnEnd})
 			result.StopReason = StopBudgetExceeded
 			err = budgetError(limit)
@@ -378,12 +445,14 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 				history = append(history, feedbackMsg)
 				pending = append(pending, feedbackMsg)
 				result.Messages = append(result.Messages, feedbackMsg)
+				inTurn = false
 				emit(Event{Type: EventTurnEnd})
 				continue
 			}
 			if err = flush(); err != nil {
 				return result, err
 			}
+			inTurn = false
 			emit(Event{Type: EventTurnEnd})
 			break
 		}
@@ -399,6 +468,7 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			if ferr := flush(); ferr != nil {
 				return result, ferr
 			}
+			inTurn = false
 			emit(Event{Type: EventTurnEnd})
 			result.StopReason = StopBudgetExceeded
 			err = budgetError(limit)
@@ -411,6 +481,7 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		if err := flush(); err != nil {
 			return result, err
 		}
+		inTurn = false
 		emit(Event{Type: EventTurnEnd})
 		if batchErr != nil {
 			return result, batchErr
@@ -430,9 +501,6 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		}
 	}
 
-	if ferr := flush(); ferr != nil && err == nil {
-		err = ferr
-	}
 	finalize()
 	usage := result.Usage
 	emit(Event{Type: EventRunEnd, Result: result, Usage: &usage, Duration: time.Since(runStart)})
@@ -462,6 +530,9 @@ func (a *Agent) callModel(ctx context.Context, req *Request, stream bool, emit e
 			}
 		case StreamToolCallStart:
 			ok = emit(Event{Type: EventToolCallStart, ToolIndex: ev.Index, ToolCall: &ToolCall{ID: ev.ToolCallID, Name: ev.ToolName, ThoughtSignature: ev.Signature}})
+			if ok && ev.ArgsDelta != "" {
+				ok = emit(Event{Type: EventToolCallDelta, ToolIndex: ev.Index, Text: ev.ArgsDelta})
+			}
 		case StreamToolCallDelta:
 			ok = emit(Event{Type: EventToolCallDelta, ToolIndex: ev.Index, Text: ev.ArgsDelta})
 		}
@@ -494,7 +565,7 @@ func (a *Agent) runTools(ctx context.Context, rc *RunContext, reg *ToolRegistry,
 		return t.Call(ctx, call.Arguments)
 	}, mws...)
 
-	pipeline := func(ctx context.Context, call ToolCall) (ToolResult, error) {
+	pipeline := func(ctx context.Context, _ int, call ToolCall) (ToolCall, ToolResult, error) {
 		return a.handleCall(ctx, rc, reg, call, exec, emit)
 	}
 	isSeq := func(name string) bool {
@@ -502,7 +573,7 @@ func (a *Agent) runTools(ctx context.Context, rc *RunContext, reg *ToolRegistry,
 		return ok && t.Spec().Annotations.Sequential
 	}
 	ex := ToolExecutor{MaxParallel: a.cfg.maxParallel}
-	results := ex.Run(ctx, calls, isSeq, pipeline, func(i int, cr *ToolCallResult) {
+	results := ex.runIndexed(ctx, calls, isSeq, pipeline, func(i int, cr *ToolCallResult) {
 		content, truncated := truncateParts(cr.Result.Content, a.toolOutputLimit(reg, cr.Call.Name))
 		cr.Result.Content = content
 		cr.Result.Truncated = truncated
@@ -518,7 +589,7 @@ func (a *Agent) runTools(ctx context.Context, rc *RunContext, reg *ToolRegistry,
 		if len(content) == 0 {
 			content = []Part{TextPart("(no output)")}
 		}
-		msgs[i] = ToolResultMessage(cr.Call.ID, cr.Call.Name, content, cr.Result.IsError)
+		msgs[i] = ToolResultMessage(calls[i].ID, calls[i].Name, content, cr.Result.IsError)
 	}
 	return msgs, batchErr
 }
@@ -556,18 +627,31 @@ func truncateParts(parts []Part, limit int) ([]Part, bool) {
 	if len(parts) == 0 {
 		return nil, false
 	}
-	out := make([]Part, len(parts))
+	out := make([]Part, 0, len(parts))
 	truncated := false
-	for i, p := range parts {
+	remaining := limit
+	for _, p := range parts {
 		if p.Type == PartText {
 			p.Text = sanitizeSystemReminderTags(p.Text)
-			if limit > 0 && len(p.Text) > limit {
-				origLen := len(p.Text)
-				p.Text = fmt.Sprintf("%s\n...[output truncated from %d bytes]", utf8util.TruncateString(p.Text, limit), origLen)
-				truncated = true
+			if limit > 0 {
+				if remaining <= 0 {
+					if !truncated {
+						out = append(out, TextPart("...[output truncated]"))
+					}
+					truncated = true
+					continue
+				}
+				if len(p.Text) > remaining {
+					origLen := len(p.Text)
+					p.Text = fmt.Sprintf("%s\n...[output truncated from %d bytes]", utf8util.TruncateString(p.Text, remaining), origLen)
+					remaining = 0
+					truncated = true
+				} else {
+					remaining -= len(p.Text)
+				}
 			}
 		}
-		out[i] = p
+		out = append(out, p)
 	}
 	return out, truncated
 }
@@ -585,17 +669,17 @@ func (a *Agent) checkPolicy(ctx context.Context, spec ToolSpec, call ToolCall) P
 // handleCall applies validation, hooks, permission policy, and middleware to a
 // single call. Hook rewrites (BeforeTool) are applied first, followed by policy
 // evaluation on final arguments.
-func (a *Agent) handleCall(ctx context.Context, rc *RunContext, reg *ToolRegistry, call ToolCall, exec ToolHandler, emit emitFunc) (ToolResult, error) {
+func (a *Agent) handleCall(ctx context.Context, rc *RunContext, reg *ToolRegistry, call ToolCall, exec ToolHandler, emit emitFunc) (ToolCall, ToolResult, error) {
 	t, ok := reg.Get(call.Name)
 	if !ok {
 		var names []string
 		for _, s := range reg.Specs() {
 			names = append(names, s.Name)
 		}
-		return ErrorResult(fmt.Sprintf("Error: unknown tool %q. Available tools: %s", call.Name, strings.Join(names, ", "))), nil
+		return call, ErrorResult(fmt.Sprintf("Error: unknown tool %q. Available tools: %s", call.Name, strings.Join(names, ", "))), nil
 	}
 	if !json.Valid(call.Arguments) {
-		return ErrorResult(fmt.Sprintf("Error: arguments for %s are not valid JSON: %s", call.Name, call.Arguments)), nil
+		return call, ErrorResult(fmt.Sprintf("Error: arguments for %s are not valid JSON: %s", call.Name, call.Arguments)), nil
 	}
 	spec := t.Spec()
 
@@ -604,7 +688,7 @@ func (a *Agent) handleCall(ctx context.Context, rc *RunContext, reg *ToolRegistr
 	origArgs := call.Arguments
 	d, err := a.hooks.BeforeTool(ctx, rc, &call)
 	if err != nil {
-		return ToolResult{}, err
+		return call, ToolResult{}, err
 	}
 	switch d.Action {
 	case HookDeny:
@@ -612,32 +696,33 @@ func (a *Agent) handleCall(ctx context.Context, rc *RunContext, reg *ToolRegistr
 		if reason == "" {
 			reason = "blocked by hook"
 		}
-		return ErrorResult("Error: tool call blocked: " + reason), nil
+		return call, ErrorResult("Error: tool call blocked: " + reason), nil
 	case HookOverride:
 		res := d.Result
 		if err := a.hooks.AfterTool(ctx, rc, call, &res); err != nil {
-			return res, err
+			return call, res, err
 		}
-		return res, nil
+		return call, res, nil
 	}
 
 	if call.Name != origName {
 		var newOk bool
 		t, newOk = reg.Get(call.Name)
 		if !newOk {
-			return ErrorResult(fmt.Sprintf("Error: hook changed tool name to unknown tool %q", call.Name)), nil
+			return call, ErrorResult(fmt.Sprintf("Error: hook changed tool name to unknown tool %q", call.Name)), nil
 		}
 		spec = t.Spec()
 	}
 
 	if !bytes.Equal(call.Arguments, origArgs) {
 		if !json.Valid(call.Arguments) {
-			return ErrorResult(fmt.Sprintf("Error: hook rewrote arguments for %s to invalid JSON: %s", call.Name, call.Arguments)), nil
+			return call, ErrorResult(fmt.Sprintf("Error: hook rewrote arguments for %s to invalid JSON: %s", call.Name, call.Arguments)), nil
 		}
 		slog.Info("tool call arguments rewritten by BeforeTool", "tool", call.Name, "from", redactSecrets(origArgs), "to", redactSecrets(call.Arguments))
+		rewrittenCall := call
 		emit(Event{
 			Type:         EventToolCallRewritten,
-			ToolCall:     &call,
+			ToolCall:     &rewrittenCall,
 			OriginalArgs: origArgs,
 			Text:         fmt.Sprintf("BeforeTool rewrote arguments for %s from %s to %s", call.Name, redactSecrets(origArgs), redactSecrets(call.Arguments)),
 		})
@@ -649,12 +734,12 @@ func (a *Agent) handleCall(ctx context.Context, rc *RunContext, reg *ToolRegistr
 	switch dec {
 	case PolicyDeny:
 		a.hooks.PermissionDenied(ctx, rc, call, "denied by policy")
-		return ErrorResult("Error: this tool call was denied by policy."), nil
+		return call, ErrorResult("Error: this tool call was denied by policy."), nil
 	case PolicyAsk:
 		req := ApprovalRequest{AgentName: a.cfg.name, Spec: spec, Call: call}
 		hookDec, decErr := a.hooks.PermissionRequest(ctx, rc, req)
 		if decErr != nil {
-			return ToolResult{}, decErr
+			return call, ToolResult{}, decErr
 		}
 		var approved bool
 		if hookDec.Handled {
@@ -663,12 +748,13 @@ func (a *Agent) handleCall(ctx context.Context, rc *RunContext, reg *ToolRegistr
 				reqArgs := call.Arguments
 				call.Arguments = hookDec.UpdatedArguments
 				if !json.Valid(call.Arguments) {
-					return ErrorResult(fmt.Sprintf("Error: OnPermissionRequest rewrote arguments for %s to invalid JSON: %s", call.Name, call.Arguments)), nil
+					return call, ErrorResult(fmt.Sprintf("Error: OnPermissionRequest rewrote arguments for %s to invalid JSON: %s", call.Name, call.Arguments)), nil
 				}
 				slog.Info("tool call arguments rewritten by OnPermissionRequest", "tool", call.Name, "from", redactSecrets(reqArgs), "to", redactSecrets(call.Arguments))
+				rewrittenCall := call
 				emit(Event{
 					Type:         EventToolCallRewritten,
-					ToolCall:     &call,
+					ToolCall:     &rewrittenCall,
 					OriginalArgs: reqArgs,
 					Text:         fmt.Sprintf("OnPermissionRequest rewrote arguments for %s from %s to %s", call.Name, redactSecrets(reqArgs), redactSecrets(call.Arguments)),
 				})
@@ -677,23 +763,23 @@ func (a *Agent) handleCall(ctx context.Context, rc *RunContext, reg *ToolRegistr
 				newDec := a.checkPolicy(ctx, spec, call)
 				if newDec == PolicyDeny {
 					a.hooks.PermissionDenied(ctx, rc, call, "denied by policy after argument rewrite")
-					return ErrorResult("Error: this tool call was denied by policy after argument rewrite."), nil
+					return call, ErrorResult("Error: this tool call was denied by policy after argument rewrite."), nil
 				}
 				if newDec == PolicyAsk && !approved {
 					a.hooks.PermissionDenied(ctx, rc, call, "denied by policy")
-					return ErrorResult("Error: this tool call was denied by policy."), nil
+					return call, ErrorResult("Error: this tool call was denied by policy."), nil
 				}
 			}
 		} else {
 			var err error
 			approved, err = a.askApproval(ctx, spec, call, emit)
 			if err != nil {
-				return ToolResult{}, fmt.Errorf("approval failed: %w", err)
+				return call, ToolResult{}, fmt.Errorf("approval failed: %w", err)
 			}
 		}
 		if !approved {
 			a.hooks.PermissionDenied(ctx, rc, call, "denied by user")
-			return ErrorResult("Error: the user denied this tool call."), nil
+			return call, ErrorResult("Error: the user denied this tool call."), nil
 		}
 	}
 
@@ -701,14 +787,14 @@ func (a *Agent) handleCall(ctx context.Context, rc *RunContext, reg *ToolRegistr
 	res, err := exec(ctx, call)
 	if err != nil {
 		if ferr := a.hooks.ToolFailure(ctx, rc, call, err); ferr != nil {
-			return res, ferr
+			return call, res, ferr
 		}
-		return res, err
+		return call, res, err
 	}
 	if err := a.hooks.AfterTool(ctx, rc, call, &res); err != nil {
-		return res, err
+		return call, res, err
 	}
-	return res, nil
+	return call, res, nil
 }
 
 func (a *Agent) askApproval(ctx context.Context, spec ToolSpec, call ToolCall, emit emitFunc) (bool, error) {
@@ -734,31 +820,56 @@ func sanitizeSystemReminderTags(s string) string {
 	return systemReminderRegex.ReplaceAllString(s, "&lt;$1system-reminder$2&gt;")
 }
 
-// redactSecrets masks sensitive fields in JSON arguments before logging.
+// redactSecrets masks sensitive fields recursively in JSON arguments before logging.
 func redactSecrets(raw json.RawMessage) string {
-	var m map[string]any
-	if err := json.Unmarshal(raw, &m); err != nil {
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
 		return string(raw)
 	}
-	redacted := false
-	for k := range m {
-		lower := strings.ToLower(k)
-		if strings.Contains(lower, "password") || strings.Contains(lower, "secret") ||
-			strings.Contains(lower, "token") || strings.Contains(lower, "api_key") ||
-			strings.Contains(lower, "apikey") || strings.Contains(lower, "authorization") ||
-			strings.Contains(lower, "credential") || strings.Contains(lower, "private_key") {
-			m[k] = "[REDACTED]"
-			redacted = true
-		}
-	}
-	if !redacted {
+	if !redactValue(v) {
 		return string(raw)
 	}
-	b, err := json.Marshal(m)
+	b, err := json.Marshal(v)
 	if err != nil {
 		return string(raw)
 	}
 	return string(b)
+}
+
+func redactValue(v any) bool {
+	switch x := v.(type) {
+	case map[string]any:
+		redacted := false
+		for k, val := range x {
+			if isSensitiveKey(k) {
+				x[k] = "[REDACTED]"
+				redacted = true
+				continue
+			}
+			if redactValue(val) {
+				redacted = true
+			}
+		}
+		return redacted
+	case []any:
+		redacted := false
+		for _, item := range x {
+			if redactValue(item) {
+				redacted = true
+			}
+		}
+		return redacted
+	default:
+		return false
+	}
+}
+
+func isSensitiveKey(k string) bool {
+	lower := strings.ToLower(k)
+	return strings.Contains(lower, "password") || strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "token") || strings.Contains(lower, "api_key") ||
+		strings.Contains(lower, "apikey") || strings.Contains(lower, "authorization") ||
+		strings.Contains(lower, "credential") || strings.Contains(lower, "private_key")
 }
 
 // terminalStopReason maps a run error to a stop reason. Explicit terminal

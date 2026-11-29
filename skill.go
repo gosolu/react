@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"maps"
 	"path"
@@ -126,24 +127,47 @@ func Parse(data []byte) (Frontmatter, string, error) {
 	var fm Frontmatter
 	data = bytes.TrimPrefix(data, []byte("\ufeff"))
 	s := strings.ReplaceAll(string(data), "\r\n", "\n")
-	if !strings.HasPrefix(s, "---\n") {
+	if !strings.HasPrefix(s, "---\n") && s != "---" {
 		return fm, strings.TrimSpace(s), errors.New("missing YAML frontmatter")
 	}
-	rest := s[4:]
-	header, body, ok := strings.Cut(rest, "\n---")
-	if !ok {
+	if s == "---" {
 		return fm, "", errors.New("unterminated YAML frontmatter")
 	}
-	if i := strings.IndexByte(body, '\n'); i >= 0 {
-		body = body[i+1:]
-	} else {
-		body = ""
+	rest := s[4:]
+	header, body, ok := splitFrontmatter(rest)
+	if !ok {
+		return fm, "", errors.New("unterminated YAML frontmatter")
 	}
 	parsed, err := parseYAMLHeader(header)
 	if err != nil {
 		return fm, "", fmt.Errorf("invalid frontmatter: %w", err)
 	}
 	return parsed, strings.TrimSpace(body), nil
+}
+
+func splitFrontmatter(rest string) (header, body string, ok bool) {
+	offset := 0
+	for {
+		nl := strings.IndexByte(rest[offset:], '\n')
+		var line string
+		var nextOffset int
+		if nl < 0 {
+			line = rest[offset:]
+			nextOffset = len(rest)
+		} else {
+			line = rest[offset : offset+nl]
+			nextOffset = offset + nl + 1
+		}
+		if strings.TrimRight(line, " \t") == "---" {
+			header = strings.TrimSuffix(rest[:offset], "\n")
+			body = rest[nextOffset:]
+			return header, body, true
+		}
+		if nl < 0 {
+			return "", "", false
+		}
+		offset = nextOffset
+	}
 }
 
 // Body returns the instructions (SKILL.md without frontmatter).
@@ -185,33 +209,56 @@ func (s *Skill) Files() ([]string, error) {
 // ReadFile reads a resource relative to the skill directory. Paths that
 // escape the skill directory (including via symlinks) are rejected.
 func (s *Skill) ReadFile(rel string) ([]byte, error) {
-	clean := path.Clean(strings.TrimPrefix(rel, "/"))
-	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || !fs.ValidPath(clean) {
-		return nil, fmt.Errorf("invalid path %q", rel)
-	}
-	if err := s.checkSymlink(clean); err != nil {
+	clean, err := s.validateFilePath(rel)
+	if err != nil {
 		return nil, err
 	}
 	return fs.ReadFile(s.fsys, path.Join(s.dir, clean))
 }
 
-func (s *Skill) checkSymlink(clean string) error {
-	var base string
-	if s.rootDir != "" {
-		base = filepath.Join(s.rootDir, filepath.FromSlash(s.dir))
-	} else if s.dir != "" && s.dir != "." {
-		base = filepath.FromSlash(s.dir)
+func (s *Skill) readFileLimit(rel string, maxBytes int64) ([]byte, bool, error) {
+	clean, err := s.validateFilePath(rel)
+	if err != nil {
+		return nil, false, err
 	}
-	if base == "" {
+	f, err := s.fsys.Open(path.Join(s.dir, clean))
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, false, err
+	}
+	if int64(len(data)) > maxBytes {
+		return data, true, nil
+	}
+	return data, false, nil
+}
+
+func (s *Skill) validateFilePath(rel string) (string, error) {
+	clean := path.Clean(strings.TrimPrefix(rel, "/"))
+	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || !fs.ValidPath(clean) {
+		return "", fmt.Errorf("invalid path %q", rel)
+	}
+	if err := s.checkSymlink(clean); err != nil {
+		return "", err
+	}
+	return clean, nil
+}
+
+func (s *Skill) checkSymlink(clean string) error {
+	if s.rootDir == "" {
 		return nil
 	}
+	base := filepath.Join(s.rootDir, filepath.FromSlash(s.dir))
 	resolvedBase, err := filepath.EvalSymlinks(base)
 	if err != nil {
-		return nil
+		return fmt.Errorf("skill: resolve root: %w", err)
 	}
 	resolvedTarget, err := filepath.EvalSymlinks(filepath.Join(base, filepath.FromSlash(clean)))
 	if err != nil {
-		return nil
+		return fmt.Errorf("skill: resolve path %q: %w", clean, err)
 	}
 	prefix := filepath.Clean(resolvedBase) + string(filepath.Separator)
 	if resolvedTarget != filepath.Clean(resolvedBase) && !strings.HasPrefix(resolvedTarget, prefix) {
@@ -270,19 +317,24 @@ func (s *Skill) filesUnder(prefix string) ([]string, error) {
 // --- Zero-dependency YAML Frontmatter Parser ---
 
 type yamlLine struct {
-	indent int
-	text   string
+	indent    int
+	text      string
+	raw       string
+	isBlank   bool
+	isComment bool
+}
+
+func skipYAMLTrivia(lines []yamlLine, i int) int {
+	for i < len(lines) && (lines[i].isBlank || lines[i].isComment) {
+		i++
+	}
+	return i
 }
 
 func parseYAMLHeader(header string) (Frontmatter, error) {
 	rawLines := strings.Split(header, "\n")
-	var lines []yamlLine
+	lines := make([]yamlLine, 0, len(rawLines))
 	for _, raw := range rawLines {
-		stripped := stripYAMLComment(raw)
-		trimmed := strings.TrimSpace(stripped)
-		if trimmed == "" {
-			continue
-		}
 		// Count leading spaces (tabs count as 2 spaces)
 		indent := 0
 	countIndent:
@@ -296,14 +348,25 @@ func parseYAMLHeader(header string) (Frontmatter, error) {
 				break countIndent
 			}
 		}
-		lines = append(lines, yamlLine{indent: indent, text: trimmed})
+		if strings.TrimSpace(raw) == "" {
+			lines = append(lines, yamlLine{indent: indent, raw: raw, isBlank: true})
+			continue
+		}
+		stripped := stripYAMLComment(raw)
+		trimmed := strings.TrimSpace(stripped)
+		if trimmed == "" {
+			lines = append(lines, yamlLine{indent: indent, raw: raw, isComment: true})
+			continue
+		}
+		lines = append(lines, yamlLine{indent: indent, text: trimmed, raw: raw})
 	}
 
-	if len(lines) == 0 {
+	first := skipYAMLTrivia(lines, 0)
+	if first >= len(lines) {
 		return Frontmatter{}, nil
 	}
 
-	parsed, _ := parseYAMLBlock(lines, 0, lines[0].indent)
+	parsed, _ := parseYAMLBlock(lines, first, lines[first].indent)
 	m, ok := parsed.(map[string]any)
 	if !ok {
 		return Frontmatter{}, nil
@@ -312,6 +375,7 @@ func parseYAMLHeader(header string) (Frontmatter, error) {
 }
 
 func parseYAMLBlock(lines []yamlLine, start int, baseIndent int) (any, int) {
+	start = skipYAMLTrivia(lines, start)
 	if start >= len(lines) {
 		return nil, start
 	}
@@ -325,6 +389,10 @@ func parseYAMLSequence(lines []yamlLine, start int, baseIndent int) ([]any, int)
 	var list []any
 	i := start
 	for i < len(lines) {
+		i = skipYAMLTrivia(lines, i)
+		if i >= len(lines) {
+			break
+		}
 		if lines[i].indent < baseIndent {
 			break
 		}
@@ -336,7 +404,7 @@ func parseYAMLSequence(lines []yamlLine, start int, baseIndent int) ([]any, int)
 			break
 		}
 		itemText := strings.TrimSpace(strings.TrimPrefix(lines[i].text, "-"))
-		nextIdx := i + 1
+		nextIdx := skipYAMLTrivia(lines, i+1)
 
 		if nextIdx >= len(lines) || lines[nextIdx].indent <= lines[i].indent {
 			list = append(list, parseYAMLScalar(itemText))
@@ -371,10 +439,51 @@ func parseYAMLSequence(lines []yamlLine, start int, baseIndent int) ([]any, int)
 	return list, i
 }
 
+func isBlockScalar(v string) (isFolded bool, chomp byte, ok bool) {
+	switch v {
+	case "|":
+		return false, 0, true
+	case "|-":
+		return false, '-', true
+	case "|+":
+		return false, '+', true
+	case ">":
+		return true, 0, true
+	case ">-":
+		return true, '-', true
+	case ">+":
+		return true, '+', true
+	default:
+		return false, 0, false
+	}
+}
+
+func stripLeadingIndent(raw string, cols int) string {
+	removed := 0
+	for i, ch := range raw {
+		if removed >= cols {
+			return raw[i:]
+		}
+		switch ch {
+		case ' ':
+			removed++
+		case '\t':
+			removed += 2
+		default:
+			return raw[i:]
+		}
+	}
+	return ""
+}
+
 func parseYAMLMapping(lines []yamlLine, start int, baseIndent int) (map[string]any, int) {
 	mapping := make(map[string]any)
 	i := start
 	for i < len(lines) {
+		i = skipYAMLTrivia(lines, i)
+		if i >= len(lines) {
+			break
+		}
 		if lines[i].indent < baseIndent {
 			break
 		}
@@ -388,20 +497,47 @@ func parseYAMLMapping(lines []yamlLine, start int, baseIndent int) (map[string]a
 			continue
 		}
 		k = unquoteYAML(k)
-		nextIdx := i + 1
 
-		// Multiline folded (>) or literal (|)
-		if v == "|" || v == ">" {
-			isFolded := v == ">"
-			var multiline []string
-			for nextIdx < len(lines) && lines[nextIdx].indent > lines[i].indent {
-				multiline = append(multiline, lines[nextIdx].text)
+		// Multiline folded (> / >- / >+) or literal (| / |- / |+)
+		if isFolded, chomp, isBlock := isBlockScalar(v); isBlock {
+			keyIndent := lines[i].indent
+			nextIdx := i + 1
+			var blockLines []yamlLine
+			blockIndent := -1
+			for nextIdx < len(lines) {
+				ln := lines[nextIdx]
+				if ln.isBlank {
+					blockLines = append(blockLines, ln)
+					nextIdx++
+					continue
+				}
+				if ln.indent <= keyIndent {
+					break
+				}
+				if blockIndent < 0 {
+					blockIndent = ln.indent
+				}
+				blockLines = append(blockLines, ln)
 				nextIdx++
 			}
+			// Trim trailing blank lines unless chomp is '+'
+			if chomp != '+' {
+				for len(blockLines) > 0 && blockLines[len(blockLines)-1].isBlank {
+					blockLines = blockLines[:len(blockLines)-1]
+				}
+			}
+			var parts []string
+			for _, ln := range blockLines {
+				if ln.isBlank {
+					parts = append(parts, "")
+				} else {
+					parts = append(parts, stripLeadingIndent(ln.raw, blockIndent))
+				}
+			}
 			if isFolded {
-				mapping[k] = strings.Join(multiline, " ")
+				mapping[k] = foldYAMLBlock(parts)
 			} else {
-				mapping[k] = strings.Join(multiline, "\n")
+				mapping[k] = strings.Join(parts, "\n")
 			}
 			i = nextIdx
 			continue
@@ -413,7 +549,8 @@ func parseYAMLMapping(lines []yamlLine, start int, baseIndent int) (map[string]a
 			continue
 		}
 
-		// Empty v: check if subsequent lines are indented child block
+		// Empty v: check if subsequent non-trivia lines are an indented child block
+		nextIdx := skipYAMLTrivia(lines, i+1)
 		if nextIdx < len(lines) && lines[nextIdx].indent > lines[i].indent {
 			child, nextI := parseYAMLBlock(lines, nextIdx, lines[nextIdx].indent)
 			mapping[k] = child
@@ -427,11 +564,31 @@ func parseYAMLMapping(lines []yamlLine, start int, baseIndent int) (map[string]a
 	return mapping, i
 }
 
+func foldYAMLBlock(lines []string) string {
+	var b strings.Builder
+	for idx, ln := range lines {
+		if idx > 0 {
+			prev := lines[idx-1]
+			if ln == "" || prev == "" {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+		}
+		b.WriteString(ln)
+	}
+	return b.String()
+}
+
 func splitYAMLKeyVal(s string) (string, string, bool) {
 	inSingle := false
 	inDouble := false
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
+		case '\\':
+			if inDouble && i+1 < len(s) {
+				i++
+			}
 		case '\'':
 			if !inDouble {
 				inSingle = !inSingle
@@ -456,6 +613,10 @@ func stripYAMLComment(s string) string {
 	inDouble := false
 	for i := 0; i < len(s); i++ {
 		switch s[i] {
+		case '\\':
+			if inDouble && i+1 < len(s) {
+				i++
+			}
 		case '\'':
 			if !inDouble {
 				inSingle = !inSingle
@@ -465,7 +626,7 @@ func stripYAMLComment(s string) string {
 				inDouble = !inDouble
 			}
 		case '#':
-			if !inSingle && !inDouble {
+			if !inSingle && !inDouble && (i == 0 || s[i-1] == ' ' || s[i-1] == '\t') {
 				return s[:i]
 			}
 		}
@@ -534,6 +695,12 @@ func parseFlowSequence(s string) []string {
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
 		switch ch {
+		case '\\':
+			cur.WriteByte(ch)
+			if inDouble && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+			}
 		case '\'':
 			if !inDouble {
 				inSingle = !inSingle
@@ -585,19 +752,29 @@ func unquoteYAML(s string) string {
 	return s
 }
 
+func yamlString(v any) (string, bool) {
+	if v == nil {
+		return "", false
+	}
+	if s, ok := v.(string); ok {
+		return strings.TrimSpace(s), true
+	}
+	return strings.TrimSpace(fmt.Sprint(v)), true
+}
+
 func mapToFrontmatter(m map[string]any) Frontmatter {
 	var fm Frontmatter
-	if v, ok := m["name"].(string); ok {
-		fm.Name = strings.TrimSpace(v)
+	if v, ok := yamlString(m["name"]); ok {
+		fm.Name = v
 	}
-	if v, ok := m["description"].(string); ok {
-		fm.Description = strings.TrimSpace(v)
+	if v, ok := yamlString(m["description"]); ok {
+		fm.Description = v
 	}
-	if v, ok := m["license"].(string); ok {
-		fm.License = strings.TrimSpace(v)
+	if v, ok := yamlString(m["license"]); ok {
+		fm.License = v
 	}
-	if v, ok := m["compatibility"].(string); ok {
-		fm.Compatibility = strings.TrimSpace(v)
+	if v, ok := yamlString(m["compatibility"]); ok {
+		fm.Compatibility = v
 	}
 	if v, ok := m["allowed-tools"]; ok {
 		fm.AllowedTools = parseAllowedTools(v)
@@ -675,6 +852,12 @@ func splitAllowedToolsString(s string) []string {
 	for i := 0; i < len(s); i++ {
 		ch := s[i]
 		switch ch {
+		case '\\':
+			cur.WriteByte(ch)
+			if inDouble && i+1 < len(s) {
+				i++
+				cur.WriteByte(s[i])
+			}
 		case '\'':
 			if !inDouble {
 				inSingle = !inSingle

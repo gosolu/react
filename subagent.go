@@ -8,12 +8,32 @@ import (
 )
 
 type depthKey struct{}
+type maxDepthKey struct{}
+type streamModeKey struct{}
 type emitterKey struct{}
 type hooksKey struct{}
 
 func depthFrom(ctx context.Context) int {
 	d, _ := ctx.Value(depthKey{}).(int)
 	return d
+}
+
+func withMaxDepth(ctx context.Context, d int) context.Context {
+	return context.WithValue(ctx, maxDepthKey{}, d)
+}
+
+func maxDepthFrom(ctx context.Context) (int, bool) {
+	d, ok := ctx.Value(maxDepthKey{}).(int)
+	return d, ok
+}
+
+func withStreamMode(ctx context.Context, stream bool) context.Context {
+	return context.WithValue(ctx, streamModeKey{}, stream)
+}
+
+func streamModeFrom(ctx context.Context) bool {
+	s, _ := ctx.Value(streamModeKey{}).(bool)
+	return s
 }
 
 func emitterFrom(ctx context.Context) emitFunc {
@@ -56,11 +76,11 @@ func (a *Agent) AsTool(name, description string) Tool {
 		}()
 
 		cctx := context.WithValue(ctx, depthKey{}, depthFrom(ctx)+1)
-		var opts []RunOption
+		sink := emitFunc(func(Event) bool { return true })
 		if parent := emitterFrom(ctx); parent != nil {
-			opts = append(opts, WithEventHandler(func(ev Event) { parent(ev) }))
+			sink = parent
 		}
-		res, err := a.Run(cctx, "", in.Task, opts...)
+		res, err := a.execute(cctx, "", in.Task, runConfig{}, streamModeFrom(ctx), sink)
 		if err != nil {
 			subErr = err
 			if res != nil && res.Output != "" {

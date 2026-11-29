@@ -7,6 +7,7 @@ import (
 	"io/fs"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -81,10 +82,10 @@ func SkillDir(dir string) SkillSource {
 func StandardSkillDirs(projectDir string) []string {
 	var dirs []string
 	if projectDir != "" {
-		dirs = append(dirs, path.Join(projectDir, ".agents", "skills"))
+		dirs = append(dirs, filepath.Join(projectDir, ".agents", "skills"))
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		dirs = append(dirs, path.Join(home, ".agents", "skills"))
+		dirs = append(dirs, filepath.Join(home, ".agents", "skills"))
 	}
 	return dirs
 }
@@ -104,6 +105,9 @@ func NewSkillRegistry() *SkillRegistry { return &SkillRegistry{skills: map[strin
 func (r *SkillRegistry) Load(sources ...SkillSource) error {
 	var errs []error
 	for _, src := range sources {
+		if src == nil {
+			continue
+		}
 		skills, err := src.Skills()
 		if err != nil {
 			errs = append(errs, err)
@@ -119,6 +123,9 @@ func (r *SkillRegistry) Load(sources ...SkillSource) error {
 
 // Add registers a single skill.
 func (r *SkillRegistry) Add(s *Skill) error {
+	if s == nil {
+		return errors.New("skill: nil skill")
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.skills == nil {
@@ -129,6 +136,16 @@ func (r *SkillRegistry) Add(s *Skill) error {
 	}
 	r.skills[s.Name] = s
 	return nil
+}
+
+func (r *SkillRegistry) pruneInvalid() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for name, s := range r.skills {
+		if err := s.Validate(); err != nil {
+			delete(r.skills, name)
+		}
+	}
 }
 
 // Get returns a skill by name.

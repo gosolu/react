@@ -168,9 +168,13 @@ func (a *Accumulator) Response() *Response {
 // chunk). Useful for providers without native streaming and for tests.
 func StreamResponse(resp *Response, chunkSize int) iter.Seq2[StreamEvent, error] {
 	return func(yield func(StreamEvent, error) bool) {
+		reasoning := resp.Reasoning
+		if reasoning == "" {
+			reasoning = resp.Message.Reasoning
+		}
 		sig := resp.Message.ReasoningSignature
-		if resp.Reasoning != "" || sig != "" {
-			chunks := chunk(resp.Reasoning, chunkSize)
+		if reasoning != "" || sig != "" {
+			chunks := chunk(reasoning, chunkSize)
 			if len(chunks) == 0 {
 				if !yield(StreamEvent{Type: StreamReasoningDelta, Signature: sig}, nil) {
 					return
@@ -211,7 +215,7 @@ func StreamResponse(resp *Response, chunkSize int) iter.Seq2[StreamEvent, error]
 				}
 			}
 		}
-		if resp.Usage.Total() > 0 {
+		if resp.Usage.Total() > 0 || resp.Usage.CacheReadTokens > 0 || resp.Usage.CacheWriteTokens > 0 {
 			u := resp.Usage
 			if !yield(StreamEvent{Type: StreamUsage, Usage: &u}, nil) {
 				return

@@ -3,6 +3,7 @@ package react
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -36,14 +37,31 @@ func NewFileStore(dir string) (*FileStore, error) {
 	return &FileStore{dir: dir}, nil
 }
 
+const (
+	// maxHexSessionIDBytes keeps hex filenames well below the 255-byte filesystem NAME_MAX
+	// limit even with ".tmp.<8-hex>" suffixes. Longer IDs fall back to SHA-256 filenames.
+	maxHexSessionIDBytes = 96
+	hashedSessionPrefix  = "sha256_"
+)
+
+func (s *FileStore) fileKey(id string) string {
+	if len(id) <= maxHexSessionIDBytes {
+		return hex.EncodeToString([]byte(id))
+	}
+	sum := sha256.Sum256([]byte(id))
+	return hashedSessionPrefix + hex.EncodeToString(sum[:])
+}
+
 func (s *FileStore) filePath(id string) string {
-	encoded := hex.EncodeToString([]byte(id))
-	return filepath.Join(s.dir, encoded+".json")
+	return filepath.Join(s.dir, s.fileKey(id)+".json")
 }
 
 // Load loads messages for sessionID. If the session does not exist,
 // an empty slice and nil error are returned.
 func (s *FileStore) Load(_ context.Context, sessionID string) ([]Message, error) {
+	if sessionID == "" {
+		return nil, errors.New("react: empty session ID")
+	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -65,6 +83,9 @@ func (s *FileStore) Load(_ context.Context, sessionID string) ([]Message, error)
 
 // Append appends messages to sessionID.
 func (s *FileStore) Append(ctx context.Context, sessionID string, msgs ...Message) error {
+	if sessionID == "" {
+		return errors.New("react: empty session ID")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -87,6 +108,9 @@ func (s *FileStore) Append(ctx context.Context, sessionID string, msgs ...Messag
 
 // Replace overwrites the message history of sessionID.
 func (s *FileStore) Replace(_ context.Context, sessionID string, msgs []Message) error {
+	if sessionID == "" {
+		return errors.New("react: empty session ID")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -95,6 +119,9 @@ func (s *FileStore) Replace(_ context.Context, sessionID string, msgs []Message)
 
 // Delete deletes the session history file.
 func (s *FileStore) Delete(_ context.Context, sessionID string) error {
+	if sessionID == "" {
+		return errors.New("react: empty session ID")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -120,8 +147,19 @@ func (s *FileStore) Sessions() []string {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") || strings.Contains(entry.Name(), ".tmp") {
 			continue
 		}
-		hexPart := strings.TrimSuffix(entry.Name(), ".json")
-		if raw, err := hex.DecodeString(hexPart); err == nil && len(raw) > 0 {
+		stem := strings.TrimSuffix(entry.Name(), ".json")
+		if strings.HasPrefix(stem, hashedSessionPrefix) {
+			data, err := os.ReadFile(filepath.Join(s.dir, entry.Name()))
+			if err != nil {
+				continue
+			}
+			var rec fileSessionRecord
+			if json.Unmarshal(data, &rec) == nil && rec.SessionID != "" {
+				out = append(out, rec.SessionID)
+			}
+			continue
+		}
+		if raw, err := hex.DecodeString(stem); err == nil && len(raw) > 0 {
 			out = append(out, string(raw))
 		}
 	}
@@ -141,7 +179,7 @@ func (s *FileStore) atomicWrite(sessionID string, msgs []Message) error {
 
 	var randSuffix [4]byte
 	_, _ = rand.Read(randSuffix[:])
-	tmpPath := filepath.Join(s.dir, fmt.Sprintf("%s.tmp.%s", hex.EncodeToString([]byte(sessionID)), hex.EncodeToString(randSuffix[:])))
+	tmpPath := filepath.Join(s.dir, fmt.Sprintf("%s.tmp.%s", s.fileKey(sessionID), hex.EncodeToString(randSuffix[:])))
 
 	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
 		return fmt.Errorf("react: failed to write temp file: %w", err)

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"iter"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,19 +14,6 @@ import (
 	"github.com/gosolu/react"
 	"github.com/gosolu/react/provider"
 )
-
-type stubClient struct {
-	postFunc   func(ctx context.Context, url string, headers map[string]string, body io.Reader) (io.ReadCloser, error)
-	streamFunc func(ctx context.Context, url string, headers map[string]string, body io.Reader) iter.Seq2[provider.SSEEvent, error]
-}
-
-func (s *stubClient) Post(ctx context.Context, url string, headers map[string]string, body io.Reader) (io.ReadCloser, error) {
-	return s.postFunc(ctx, url, headers, body)
-}
-
-func (s *stubClient) Stream(ctx context.Context, url string, headers map[string]string, body io.Reader) iter.Seq2[provider.SSEEvent, error] {
-	return s.streamFunc(ctx, url, headers, body)
-}
 
 func TestGeminiChatCompletionsMode(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -614,4 +600,125 @@ func TestGeminiInteractions_Multimodal(t *testing.T) {
 	if c2["type"] != "image" || c2["uri"] != "https://example.com/test.jpg" {
 		t.Errorf("item 2 = %+v", c2)
 	}
+}
+
+func TestGeminiInteractions_ResponseFormat(t *testing.T) {
+	var capturedBody map[string]any
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintln(w, `{"id":"v1_rf","status":"completed","steps":[{"type":"model_output","content":[{"type":"text","text":"{\"score\":9}"}]}]}`)
+	}))
+	defer ts.Close()
+
+	p := New(provider.Config{APIKey: "test-key", BaseURL: ts.URL})
+	_, err := p.Generate(context.Background(), &react.Request{
+		Model:    ModelGemini38Flash,
+		Messages: []react.Message{react.UserText("rate this")},
+		ResponseFormat: &react.ResponseFormat{
+			Type:   "json_schema",
+			Name:   "Rating",
+			Schema: json.RawMessage(`{"type":"object","properties":{"score":{"type":"integer"}},"required":["score"]}`),
+		},
+	})
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+
+	rf, ok := capturedBody["response_format"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected top-level response_format, got body: %+v", capturedBody)
+	}
+	if rf["type"] != "text" || rf["mime_type"] != "application/json" {
+		t.Fatalf("unexpected response_format: %+v", rf)
+	}
+	if _, ok := rf["schema"].(map[string]any); !ok {
+		t.Fatalf("expected schema inside response_format, got %+v", rf)
+	}
+	if gc, ok := capturedBody["generation_config"].(map[string]any); ok {
+		if gc["response_mime_type"] != nil || gc["response_schema"] != nil {
+			t.Fatalf("response format keys should not be in generation_config: %+v", gc)
+		}
+	}
+}
+
+func TestGeminiInteractions_Stream_IncompleteFailedAndInitialArgs(t *testing.T) {
+	t.Run("step.start initial args and interaction.complete incomplete", func(t *testing.T) {
+		sseData := `event: step.start
+data: {"type":"step.start","index":0,"step":{"type":"function_call","id":"fc_eager","name":"search","arguments":{"q":"go"}}}
+
+event: interaction.complete
+data: {"type":"interaction.complete","interaction":{"status":"completed","usage":{"total_input_tokens":7,"total_output_tokens":3}}}
+`
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, sseData)
+		}))
+		defer ts.Close()
+
+		p := New(provider.Config{APIKey: "k", BaseURL: ts.URL})
+		var acc react.Accumulator
+		for ev, err := range p.Stream(context.Background(), &react.Request{Model: ModelGemini38Flash}) {
+			if err != nil {
+				t.Fatal(err)
+			}
+			acc.Add(ev)
+		}
+		resp := acc.Response()
+		if len(resp.Message.ToolCalls) != 1 || string(resp.Message.ToolCalls[0].Arguments) != `{"q":"go"}` {
+			t.Fatalf("unexpected tool calls: %+v", resp.Message.ToolCalls)
+		}
+		if resp.StopReason != react.StopToolCall {
+			t.Fatalf("stop = %q, want StopToolCall", resp.StopReason)
+		}
+	})
+
+	t.Run("status_update incomplete maps to StopLength", func(t *testing.T) {
+		sseData := `event: content.delta
+data: {"type":"content.delta","delta":{"type":"text","text":"truncated"}}
+
+event: interaction.status_update
+data: {"type":"interaction.status_update","status":"incomplete"}
+`
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, sseData)
+		}))
+		defer ts.Close()
+
+		p := New(provider.Config{APIKey: "k", BaseURL: ts.URL})
+		var acc react.Accumulator
+		for ev, err := range p.Stream(context.Background(), &react.Request{Model: ModelGemini38Flash}) {
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			acc.Add(ev)
+		}
+		if acc.Response().StopReason != react.StopLength {
+			t.Fatalf("stop = %q, want StopLength", acc.Response().StopReason)
+		}
+	})
+
+	t.Run("status_update failed yields error", func(t *testing.T) {
+		sseData := `event: interaction.status_update
+data: {"type":"interaction.status_update","status":"failed"}
+`
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = fmt.Fprint(w, sseData)
+		}))
+		defer ts.Close()
+
+		p := New(provider.Config{APIKey: "k", BaseURL: ts.URL})
+		var gotErr error
+		for _, err := range p.Stream(context.Background(), &react.Request{Model: ModelGemini38Flash}) {
+			if err != nil {
+				gotErr = err
+				break
+			}
+		}
+		if gotErr == nil {
+			t.Fatal("expected error on failed interaction")
+		}
+	})
 }

@@ -24,7 +24,7 @@ import (
 
 func main() {
 	providerFlag := flag.String("provider", "mock", "LLM provider: openai | anthropic | deepseek | opencode | gemini | mock")
-	apiFlag := flag.String("api", "completions", "API protocol: completions | responses")
+	apiFlag := flag.String("api", "completions", "API protocol: completions | responses | interactions")
 	modelFlag := flag.String("model", "", "Model identifier (defaults to provider standard)")
 	baseURLFlag := flag.String("base-url", "", "Custom BaseURL (e.g. for Ollama / vLLM / local AI)")
 	streamFlag := flag.Bool("stream", true, "Enable streaming responses")
@@ -105,9 +105,18 @@ func main() {
 		if model == "" {
 			model = "mock-model"
 		}
-		p = mock.New(
-			mock.Text("Hello! I am running in mock offline mode. Configure --provider openai, anthropic, deepseek, opencode, or gemini for live models."),
-		)
+		p = mock.NewFunc(func(_ context.Context, req *react.Request) (*react.Response, error) {
+			reply := "Hello! I am running in mock offline mode. Configure --provider openai, anthropic, deepseek, opencode, or gemini for live models."
+			if len(req.Messages) > 1 {
+				last := req.Messages[len(req.Messages)-1].Text()
+				reply = fmt.Sprintf("[mock echo] %s", last)
+			}
+			return &react.Response{
+				Message:    react.AssistantText(reply),
+				StopReason: react.StopEnd,
+				Usage:      react.Usage{InputTokens: 10, OutputTokens: len(reply)/4 + 1},
+			}, nil
+		})
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown provider: %s\n", *providerFlag)
 		os.Exit(1)
@@ -217,15 +226,34 @@ func main() {
 		}
 
 		if *streamFlag {
+			inThinking := false
 			for ev, err := range a.Stream(ctx, sessionID, input) {
 				if err != nil {
+					if inThinking {
+						fmt.Println()
+						inThinking = false
+					}
 					fmt.Printf("\n[Error: %v]\n", err)
 					break
 				}
 				switch ev.Type {
+				case react.EventReasoningDelta:
+					if !inThinking {
+						fmt.Print("\n[thinking] ")
+						inThinking = true
+					}
+					fmt.Print(ev.Text)
 				case react.EventTextDelta:
+					if inThinking {
+						fmt.Print("\n\n")
+						inThinking = false
+					}
 					fmt.Print(ev.Text)
 				case react.EventToolCallStart:
+					if inThinking {
+						fmt.Println()
+						inThinking = false
+					}
 					fmt.Printf("\n⚙️  Calling [%s]...\n", ev.ToolCall.Name)
 				case react.EventToolResult:
 					status := "✓"

@@ -37,6 +37,7 @@ type Agent struct {
 	sessionMu    sync.Mutex
 	sessionGates map[string]*sessionGate
 	closeOnce    sync.Once
+	closeErr     error
 	closed       atomic.Bool
 }
 
@@ -57,7 +58,9 @@ func New(opts ...Option) (*Agent, error) {
 		maxToolOutput: 64 * 1024,
 	}
 	for _, o := range opts {
-		o(&cfg)
+		if o != nil {
+			o(&cfg)
+		}
 	}
 	if cfg.provider == nil {
 		return nil, ErrNoProvider
@@ -87,6 +90,10 @@ func New(opts ...Option) (*Agent, error) {
 
 	reg := &registrar{a: a, skillSources: append([]SkillSource(nil), cfg.skillSources...)}
 	for _, p := range cfg.plugins {
+		if p == nil {
+			_ = a.Close()
+			return nil, errors.New("agent: nil plugin")
+		}
 		reg.current = p.Name()
 		if err := p.Init(context.Background(), reg); err != nil {
 			_ = a.Close()
@@ -98,6 +105,9 @@ func New(opts ...Option) (*Agent, error) {
 	if err := a.skills.Load(reg.skillSources...); err != nil && cfg.strictSkills {
 		_ = a.Close()
 		return nil, fmt.Errorf("agent: load skills: %w", err)
+	}
+	if !cfg.strictSkills {
+		a.skills.pruneInvalid()
 	}
 	if a.skills.Len() > 0 {
 		for _, t := range a.skills.Tools() {
@@ -182,9 +192,9 @@ func (a *Agent) lockSession(ctx context.Context, id string) (func(), error) {
 
 // Close releases plugin resources (in reverse order). It is idempotent.
 func (a *Agent) Close() error {
-	var errs []error
 	a.closeOnce.Do(func() {
 		a.closed.Store(true)
+		var errs []error
 		for _, v := range slices.Backward(a.plugins) {
 			if c, ok := v.(Closer); ok {
 				if err := c.Close(); err != nil {
@@ -192,8 +202,9 @@ func (a *Agent) Close() error {
 				}
 			}
 		}
+		a.closeErr = errors.Join(errs...)
 	})
-	return errors.Join(errs...)
+	return a.closeErr
 }
 
 // registrar implements Registrar during New.

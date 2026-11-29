@@ -49,6 +49,9 @@ func NewTool[In, Out any](name, description string, fn func(ctx context.Context,
 		o(&spec)
 	}
 	return &funcTool{spec: spec, fn: func(ctx context.Context, args json.RawMessage) (ToolResult, error) {
+		if fn == nil {
+			return ToolResult{}, fmt.Errorf("tool %q has nil handler", name)
+		}
 		var in In
 		if s := strings.TrimSpace(string(args)); s != "" && s != "null" {
 			if err := json.Unmarshal(args, &in); err != nil {

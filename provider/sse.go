@@ -62,7 +62,7 @@ func ReadSSE(r io.Reader) iter.Seq2[SSEEvent, error] {
 // CheckSSEError inspects an SSE event for mid-stream error payloads and returns
 // a formatted error with prefix if found, or nil if the event is not an error.
 func CheckSSEError(sse SSEEvent, prefix string) error {
-	if sse.Event != "error" && !strings.Contains(sse.Data, `"error"`) {
+	if sse.Event != "error" && !strings.Contains(sse.Data, `"error"`) && !strings.Contains(sse.Data, `"errors"`) {
 		return nil
 	}
 	var payload struct {

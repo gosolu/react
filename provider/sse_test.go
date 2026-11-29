@@ -18,3 +18,16 @@ func TestReadSSE(t *testing.T) {
 		t.Fatalf("%+v", got)
 	}
 }
+
+func TestCheckSSEErrorErrorsArray(t *testing.T) {
+	sse := SSEEvent{
+		Data: `{"errors":[{"message":"quota exceeded","code":"RESOURCE_EXHAUSTED"}]}`,
+	}
+	err := CheckSSEError(sse, "test")
+	if err == nil {
+		t.Fatal("expected CheckSSEError to detect errors array")
+	}
+	if !strings.Contains(err.Error(), "quota exceeded") || !strings.Contains(err.Error(), "RESOURCE_EXHAUSTED") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

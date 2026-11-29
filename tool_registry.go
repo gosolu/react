@@ -1,6 +1,7 @@
 package react
 
 import (
+	"errors"
 	"fmt"
 	"regexp"
 	"sync"
@@ -29,6 +30,9 @@ func NewToolRegistry(tools ...Tool) *ToolRegistry {
 
 // Register adds a tool. Names must be unique and match [a-zA-Z0-9_-]{1,64}.
 func (r *ToolRegistry) Register(t Tool) error {
+	if t == nil {
+		return errors.New("tool: nil tool")
+	}
 	name := t.Spec().Name
 	if !validName.MatchString(name) {
 		return fmt.Errorf("tool: invalid name %q", name)

@@ -94,3 +94,23 @@ func TestSummarize(t *testing.T) {
 		t.Fatalf("summarizer called %d times", p.calls)
 	}
 }
+
+func TestContextSummarizerNilProviderAndZeroAvail(t *testing.T) {
+	// Nil provider returns error instead of panicking
+	nilSum := &ContextSummarizer{}
+	if _, err := nilSum.Fit(context.Background(), "", history(), 200); err == nil {
+		t.Fatal("expected error when ContextSummarizer.Provider is nil")
+	}
+
+	// System prompt larger than budget (avail <= 0) must not waste an LLM call
+	p := &testSummarizeProvider{text: "SHOULD NOT BE CALLED"}
+	s := &ContextSummarizer{Provider: p, Model: "m"}
+	out, err := s.Fit(context.Background(), strings.Repeat("x", 4000), history(), 100)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if p.calls != 0 {
+		t.Fatalf("expected 0 provider calls when avail <= 0, got %d", p.calls)
+	}
+	validate(t, out)
+}

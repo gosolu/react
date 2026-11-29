@@ -435,3 +435,128 @@ func TestSkillReadFileSymlinkTraversalBlocked(t *testing.T) {
 		t.Fatal("expected symlink escaping skill root to be rejected")
 	}
 }
+
+func TestYAMLParserEdgeCases(t *testing.T) {
+	t.Run("hash in unquoted values and escaped quotes", func(t *testing.T) {
+		raw := "---\nname: csharp-helper\ndescription: Supports C# and F# at https://example.com/docs#api # trailing comment\ncompatibility: \"Works with \\\"quoted\\\" # literal\"\n---\nbody\n"
+		fm, body, err := Parse([]byte(raw))
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		if fm.Description != "Supports C# and F# at https://example.com/docs#api" {
+			t.Fatalf("description = %q", fm.Description)
+		}
+		if fm.Compatibility != `Works with "quoted" # literal` {
+			t.Fatalf("compatibility = %q", fm.Compatibility)
+		}
+		if body != "body" {
+			t.Fatalf("body = %q", body)
+		}
+	})
+
+	t.Run("multiline block scalars preserve hash, indent, and chomping", func(t *testing.T) {
+		raw := "---\nname: multi\ndescription: |-\n  # Heading inside block\n    indented line\n  ---not-closing\n---\nbody\n"
+		fm, body, err := Parse([]byte(raw))
+		if err != nil {
+			t.Fatalf("Parse failed: %v", err)
+		}
+		want := "# Heading inside block\n  indented line\n---not-closing"
+		if fm.Description != want {
+			t.Fatalf("description = %q, want %q", fm.Description, want)
+		}
+		if body != "body" {
+			t.Fatalf("body = %q", body)
+		}
+	})
+
+	t.Run("empty frontmatter and numeric name", func(t *testing.T) {
+		_, body, err := Parse([]byte("---\n---\nonly body"))
+		if err != nil || body != "only body" {
+			t.Fatalf("empty frontmatter: body=%q err=%v", body, err)
+		}
+		fm, _, err := Parse([]byte("---\nname: 123\ndescription: numeric name\n---\nbody"))
+		if err != nil || fm.Name != "123" {
+			t.Fatalf("numeric name: fm=%+v err=%v", fm, err)
+		}
+	})
+}
+
+func TestActivateSkillFailureDoesNotPoisonState(t *testing.T) {
+	dir := t.TempDir()
+	skillDir := filepath.Join(dir, "ephemeral")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	skillFile := filepath.Join(skillDir, "SKILL.md")
+	if err := os.WriteFile(skillFile, []byte("---\nname: ephemeral\ndescription: test\nallowed-tools: safe_tool\n---\nbody"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := NewSkillRegistry()
+	if err := reg.Load(SkillDir(dir)); err != nil {
+		t.Fatal(err)
+	}
+	// Remove SKILL.md so s.Body() fails on activation.
+	_ = os.Remove(skillFile)
+
+	rc := &RunContext{}
+	ctx := WithRunContext(context.Background(), rc)
+	activate := reg.Tools()[0]
+	if _, err := activate.Call(ctx, json.RawMessage(`{"name":"ephemeral"}`)); err == nil {
+		t.Fatal("expected error when SKILL.md was removed")
+	}
+	if len(ActiveSkillAllowedTools(ctx)) != 0 {
+		t.Fatalf("expected AllowedTools not to be granted on failed activation, got %v", ActiveSkillAllowedTools(ctx))
+	}
+	// Restore file and retry: should activate cleanly rather than reporting "already active".
+	if err := os.WriteFile(skillFile, []byte("---\nname: ephemeral\ndescription: test\nallowed-tools: safe_tool\n---\nrestored body"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := activate.Call(ctx, json.RawMessage(`{"name":"ephemeral"}`))
+	if err != nil || res.IsError || !strings.Contains(res.Text(), "restored body") {
+		t.Fatalf("expected retry activation to succeed, got res=%q err=%v", res.Text(), err)
+	}
+}
+
+func TestReadSkillFileLargeUTF8Truncation(t *testing.T) {
+	// > maxSkillFileBytes of 3-byte CJK chars to verify streaming limit and UTF-8 boundary handling.
+	bigUTF8 := strings.Repeat("世", maxSkillFileBytes/3+100)
+	fsys := fstest.MapFS{
+		"big/SKILL.md":  {Data: []byte("---\nname: big\ndescription: test\n---\nbody")},
+		"big/notes.txt": {Data: []byte(bigUTF8)},
+	}
+	reg := NewSkillRegistry()
+	if err := reg.Load(SkillFS(fsys, ".")); err != nil {
+		t.Fatal(err)
+	}
+	readFile := reg.Tools()[1]
+	res, err := readFile.Call(context.Background(), json.RawMessage(`{"name":"big","path":"notes.txt"}`))
+	if err != nil || res.IsError {
+		t.Fatalf("expected clean truncation without false binary error, got err=%v res=%q", err, res.Text())
+	}
+	if !strings.HasSuffix(res.Text(), "...[truncated]") {
+		t.Fatalf("expected truncation suffix, got len=%d", len(res.Text()))
+	}
+}
+
+func TestNonStrictSkillsSkipsSpecInvalidSkill(t *testing.T) {
+	fsys := fstest.MapFS{
+		"skills/good/SKILL.md": {Data: []byte("---\nname: good\ndescription: valid skill\n---\nbody")},
+		"skills/bad/SKILL.md":  {Data: []byte("---\nname: mismatched-name\ndescription: dir mismatch\n---\nbody")},
+	}
+	p := &testSummarizeProvider{text: "ok"}
+
+	// Non-strict mode (default): skips invalid skill and loads valid one.
+	a, err := New(WithProvider(p), WithSkillSources(SkillFS(fsys, "skills")))
+	if err != nil {
+		t.Fatalf("expected non-strict New to skip invalid skill, got: %v", err)
+	}
+	if len(a.Skills()) != 1 || a.Skills()[0].Name != "good" {
+		t.Fatalf("expected only 'good' skill loaded, got %+v", a.Skills())
+	}
+
+	// Strict mode: rejects invalid skill.
+	if _, err := New(WithProvider(p), WithSkillSources(SkillFS(fsys, "skills")), WithStrictSkills()); err == nil {
+		t.Fatal("expected strict New to fail on spec-invalid skill")
+	}
+}

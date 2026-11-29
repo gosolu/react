@@ -129,7 +129,7 @@ func buildResponsesTextFormat(rf *react.ResponseFormat) map[string]any {
 		var schema map[string]any
 		if json.Unmarshal(rf.Schema, &schema) == nil {
 			if rf.Strict != nil && *rf.Strict {
-				ensureAdditionalPropertiesFalse(schema)
+				NormalizeStrictSchema(schema, true)
 			}
 			out["schema"] = schema
 		} else {
@@ -192,10 +192,18 @@ func buildResponsesToolOutput(m react.Message) string {
 	return b.String()
 }
 
+// ResponsesError describes an error object inside a Responses API envelope.
+type ResponsesError struct {
+	Code    any    `json:"code"`
+	Message string `json:"message"`
+	Type    string `json:"type"`
+}
+
 // ResponsesResponseEnvelope represents the top-level Response object from /responses.
 type ResponsesResponseEnvelope struct {
 	ID                string                      `json:"id"`
 	Status            string                      `json:"status"`
+	Error             *ResponsesError             `json:"error"`
 	Output            []ResponsesOutputItem       `json:"output"`
 	OutputText        string                      `json:"output_text"`
 	IncompleteDetails *ResponsesIncompleteDetails `json:"incomplete_details"`
@@ -230,9 +238,27 @@ type ResponsesIncompleteDetails struct {
 
 // ResponsesUsage contains token usage details.
 type ResponsesUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
-	TotalTokens  int `json:"total_tokens"`
+	InputTokens        int `json:"input_tokens"`
+	OutputTokens       int `json:"output_tokens"`
+	TotalTokens        int `json:"total_tokens"`
+	InputTokensDetails *struct {
+		CachedTokens int `json:"cached_tokens"`
+	} `json:"input_tokens_details"`
+}
+
+func (u *ResponsesUsage) toUsage() react.Usage {
+	if u == nil {
+		return react.Usage{}
+	}
+	var cached int
+	if u.InputTokensDetails != nil {
+		cached = u.InputTokensDetails.CachedTokens
+	}
+	return react.Usage{
+		InputTokens:     u.InputTokens,
+		OutputTokens:    u.OutputTokens,
+		CacheReadTokens: cached,
+	}
 }
 
 func mapResponsesStopReason(hasToolCalls bool, inc *ResponsesIncompleteDetails) react.StopReason {
@@ -258,6 +284,15 @@ func ParseResponsesResponse(r io.Reader) (*react.Response, error) {
 	if err := json.NewDecoder(r).Decode(&env); err != nil {
 		return nil, fmt.Errorf("responses: decode response: %w", err)
 	}
+	if env.Error != nil && env.Error.Message != "" {
+		if env.Error.Code != nil && env.Error.Code != "" {
+			return nil, fmt.Errorf("responses: api error: %s (code %v)", env.Error.Message, env.Error.Code)
+		}
+		return nil, fmt.Errorf("responses: api error: %s", env.Error.Message)
+	}
+	if env.Status == "failed" {
+		return nil, fmt.Errorf("responses: response failed")
+	}
 
 	msg := react.Message{Role: react.RoleAssistant}
 	var textBuilder, reasoningBuilder strings.Builder
@@ -275,10 +310,14 @@ func ParseResponsesResponse(r io.Reader) (*react.Response, error) {
 			if callID == "" {
 				callID = item.ID
 			}
+			args := strings.TrimSpace(item.Arguments)
+			if args == "" {
+				args = "{}"
+			}
 			msg.ToolCalls = append(msg.ToolCalls, react.ToolCall{
 				ID:        callID,
 				Name:      item.Name,
-				Arguments: json.RawMessage(item.Arguments),
+				Arguments: json.RawMessage(args),
 			})
 		case "reasoning":
 			for _, part := range item.Content {
@@ -305,17 +344,11 @@ func ParseResponsesResponse(r io.Reader) (*react.Response, error) {
 	}
 	msg.Reasoning = reasoningBuilder.String()
 
-	var usage react.Usage
-	if env.Usage != nil {
-		usage.InputTokens = env.Usage.InputTokens
-		usage.OutputTokens = env.Usage.OutputTokens
-	}
-
 	return &react.Response{
 		Message:    msg,
 		Reasoning:  msg.Reasoning,
 		StopReason: mapResponsesStopReason(len(msg.ToolCalls) > 0, env.IncompleteDetails),
-		Usage:      usage,
+		Usage:      env.Usage.toUsage(),
 	}, nil
 }
 
@@ -328,6 +361,7 @@ func StreamResponses(ctx context.Context, r io.Reader) iter.Seq2[react.StreamEve
 func StreamResponsesEvents(ctx context.Context, events iter.Seq2[SSEEvent, error]) iter.Seq2[react.StreamEvent, error] {
 	return func(yield func(react.StreamEvent, error) bool) {
 		var toolCallSeen, finishedCleanly bool
+		toolArgsSeen := make(map[int]bool)
 
 		for sse, err := range events {
 			if err != nil {
@@ -348,6 +382,7 @@ func StreamResponsesEvents(ctx context.Context, events iter.Seq2[SSEEvent, error
 				Type        string `json:"type"`
 				OutputIndex int    `json:"output_index"`
 				Delta       string `json:"delta"`
+				Arguments   string `json:"arguments"`
 				Item        *struct {
 					ID        string `json:"id"`
 					Type      string `json:"type"`
@@ -396,11 +431,15 @@ func StreamResponsesEvents(ctx context.Context, events iter.Seq2[SSEEvent, error
 					if callID == "" {
 						callID = base.Item.ID
 					}
+					if base.Item.Arguments != "" {
+						toolArgsSeen[base.OutputIndex] = true
+					}
 					if !yield(react.StreamEvent{
 						Type:       react.StreamToolCallStart,
 						Index:      base.OutputIndex,
 						ToolCallID: callID,
 						ToolName:   base.Item.Name,
+						ArgsDelta:  base.Item.Arguments,
 					}, nil) {
 						return
 					}
@@ -409,6 +448,7 @@ func StreamResponsesEvents(ctx context.Context, events iter.Seq2[SSEEvent, error
 			case "response.function_call_arguments.delta":
 				toolCallSeen = true
 				if base.Delta != "" {
+					toolArgsSeen[base.OutputIndex] = true
 					if !yield(react.StreamEvent{
 						Type:      react.StreamToolCallDelta,
 						Index:     base.OutputIndex,
@@ -418,22 +458,37 @@ func StreamResponsesEvents(ctx context.Context, events iter.Seq2[SSEEvent, error
 					}
 				}
 
-			case "response.completed", "response.done":
+			case "response.function_call_arguments.done":
+				toolCallSeen = true
+				if base.Arguments != "" && !toolArgsSeen[base.OutputIndex] {
+					toolArgsSeen[base.OutputIndex] = true
+					if !yield(react.StreamEvent{
+						Type:      react.StreamToolCallDelta,
+						Index:     base.OutputIndex,
+						ArgsDelta: base.Arguments,
+					}, nil) {
+						return
+					}
+				}
+
+			case "response.completed", "response.done", "response.incomplete":
 				finishedCleanly = true
+				var inc *ResponsesIncompleteDetails
 				if base.Response != nil {
 					if base.Response.Usage != nil {
-						u := react.Usage{
-							InputTokens:  base.Response.Usage.InputTokens,
-							OutputTokens: base.Response.Usage.OutputTokens,
-						}
+						u := base.Response.Usage.toUsage()
 						if !yield(react.StreamEvent{Type: react.StreamUsage, Usage: &u}, nil) {
 							return
 						}
 					}
-					stopReason := mapResponsesStopReason(toolCallSeen, base.Response.IncompleteDetails)
-					if !yield(react.StreamEvent{Type: react.StreamDone, StopReason: stopReason}, nil) {
-						return
-					}
+					inc = base.Response.IncompleteDetails
+				}
+				if eventType == "response.incomplete" && inc == nil {
+					inc = &ResponsesIncompleteDetails{Reason: "incomplete"}
+				}
+				stopReason := mapResponsesStopReason(toolCallSeen, inc)
+				if !yield(react.StreamEvent{Type: react.StreamDone, StopReason: stopReason}, nil) {
+					return
 				}
 			}
 		}

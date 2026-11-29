@@ -22,6 +22,9 @@ func SchemaFor[T any]() json.RawMessage {
 
 // Schema returns the JSON Schema for t.
 func Schema(t reflect.Type) json.RawMessage {
+	if t == nil {
+		return json.RawMessage("{}")
+	}
 	s := schemaOf(t, map[reflect.Type]bool{})
 	if s["type"] == nil && t.Kind() != reflect.Interface {
 		s["type"] = "object"
@@ -72,8 +75,9 @@ func schemaOf(t reflect.Type, visiting map[reflect.Type]bool) map[string]any {
 		visiting[t] = true
 		defer delete(visiting, t)
 		props := map[string]any{}
+		reqSet := map[string]bool{}
 		var required []string
-		addStructFields(t, visiting, props, &required)
+		addStructFields(t, visiting, props, reqSet, &required, false)
 		s := map[string]any{"type": "object", "properties": props}
 		if len(required) > 0 {
 			s["required"] = required
@@ -84,7 +88,14 @@ func schemaOf(t reflect.Type, visiting map[reflect.Type]bool) map[string]any {
 	}
 }
 
-func addStructFields(t reflect.Type, visiting map[reflect.Type]bool, props map[string]any, required *[]string) {
+func addStructFields(t reflect.Type, visiting map[reflect.Type]bool, props map[string]any, reqSet map[string]bool, required *[]string, forceOptional bool) {
+	type embedded struct {
+		ft       reflect.Type
+		optional bool
+	}
+	var embeddeds []embedded
+
+	// Pass 1: direct fields take precedence over fields promoted from embedded structs.
 	for i := range t.NumField() {
 		f := t.Field(i)
 		tag := f.Tag.Get("json")
@@ -94,16 +105,15 @@ func addStructFields(t reflect.Type, visiting map[reflect.Type]bool, props map[s
 		name, opts, _ := strings.Cut(tag, ",")
 		if f.Anonymous && name == "" {
 			ft := f.Type
+			isPtr := ft.Kind() == reflect.Pointer
 			for ft.Kind() == reflect.Pointer {
 				ft = ft.Elem()
 			}
 			if ft.Kind() == reflect.Struct {
-				if visiting[ft] {
-					continue
-				}
-				visiting[ft] = true
-				addStructFields(ft, visiting, props, required)
-				delete(visiting, ft)
+				embeddeds = append(embeddeds, embedded{
+					ft:       ft,
+					optional: forceOptional || isPtr || strings.Contains(opts, "omitempty"),
+				})
 				continue
 			}
 		}
@@ -112,6 +122,9 @@ func addStructFields(t reflect.Type, visiting map[reflect.Type]bool, props map[s
 		}
 		if name == "" {
 			name = f.Name
+		}
+		if _, exists := props[name]; exists {
+			continue
 		}
 		ps := schemaOf(f.Type, visiting)
 		if d := f.Tag.Get("desc"); d != "" {
@@ -122,16 +135,27 @@ func addStructFields(t reflect.Type, visiting map[reflect.Type]bool, props map[s
 		}
 		props[name] = ps
 
-		req := f.Type.Kind() != reflect.Pointer && !strings.Contains(opts, "omitempty")
+		req := !forceOptional && f.Type.Kind() != reflect.Pointer && !strings.Contains(opts, "omitempty")
 		switch f.Tag.Get("required") {
 		case "true":
 			req = true
 		case "false":
 			req = false
 		}
-		if req {
+		if req && !reqSet[name] {
+			reqSet[name] = true
 			*required = append(*required, name)
 		}
+	}
+
+	// Pass 2: promoted fields from embedded structs.
+	for _, em := range embeddeds {
+		if visiting[em.ft] {
+			continue
+		}
+		visiting[em.ft] = true
+		addStructFields(em.ft, visiting, props, reqSet, required, em.optional)
+		delete(visiting, em.ft)
 	}
 }
 
@@ -148,6 +172,11 @@ func enumValues(spec string, typ any) []any {
 		case "number":
 			if n, err := strconv.ParseFloat(v, 64); err == nil {
 				out = append(out, n)
+				continue
+			}
+		case "boolean":
+			if b, err := strconv.ParseBool(v); err == nil {
+				out = append(out, b)
 				continue
 			}
 		}

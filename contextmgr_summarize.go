@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -51,6 +52,9 @@ func (s *ContextSummarizer) Fit(ctx context.Context, system string, msgs []Messa
 	if total <= avail {
 		return msgs, nil
 	}
+	if avail <= 0 {
+		return window(system, msgs, budget, est), nil
+	}
 
 	ratio := s.RecentRatio
 	if ratio <= 0 || ratio >= 1 {
@@ -91,6 +95,9 @@ func (s *ContextSummarizer) Fit(ctx context.Context, system string, msgs []Messa
 }
 
 func (s *ContextSummarizer) summarize(ctx context.Context, msgs []Message) (string, error) {
+	if s.Provider == nil {
+		return "", errors.New("summarizer provider is required")
+	}
 	transcript := Render(msgs, 2000)
 	sum := sha256.Sum256([]byte(transcript))
 	key := hex.EncodeToString(sum[:])

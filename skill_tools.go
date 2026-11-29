@@ -36,7 +36,19 @@ func (r *SkillRegistry) Tools() []Tool {
 				return ErrorResult(fmt.Sprintf("unknown skill %q; available: %s", in.Name, r.names())), nil
 			}
 			key := "skill.active." + s.Name
-			if rc := RunContextFrom(ctx); rc != nil {
+			rc := RunContextFrom(ctx)
+			if rc != nil {
+				if v, ok := rc.Get(key); ok {
+					if b, ok := v.(bool); ok && b {
+						return TextResult(fmt.Sprintf("Skill %q is already active; its instructions are above.", s.Name)), nil
+					}
+				}
+			}
+			body, err := s.Body()
+			if err != nil {
+				return ToolResult{}, err
+			}
+			if rc != nil {
 				var already bool
 				rc.Update(key, func(old any) any {
 					if b, ok := old.(bool); ok && b {
@@ -50,10 +62,6 @@ func (r *SkillRegistry) Tools() []Tool {
 				if len(s.AllowedTools) > 0 {
 					AddSkillAllowedTools(rc, s.AllowedTools...)
 				}
-			}
-			body, err := s.Body()
-			if err != nil {
-				return ToolResult{}, err
 			}
 			var b strings.Builder
 			fmt.Fprintf(&b, "<skill name=%q>\n%s\n</skill>\n", s.Name, body)
@@ -78,15 +86,18 @@ func (r *SkillRegistry) Tools() []Tool {
 			if !ok {
 				return ErrorResult(fmt.Sprintf("unknown skill %q", in.Name)), nil
 			}
-			data, err := s.ReadFile(in.Path)
+			data, truncated, err := s.readFileLimit(in.Path, maxSkillFileBytes)
 			if err != nil {
 				return ErrorResult(err.Error()), nil
+			}
+			if truncated {
+				data = utf8util.TruncateBytes(data, maxSkillFileBytes)
 			}
 			if !utf8.Valid(data) {
 				return ErrorResult(fmt.Sprintf("%s is a binary file (%d bytes)", in.Path, len(data))), nil
 			}
-			if len(data) > maxSkillFileBytes {
-				return TextResult(string(utf8util.TruncateBytes(data, maxSkillFileBytes)) + "\n...[truncated]"), nil
+			if truncated {
+				return TextResult(string(data) + "\n...[truncated]"), nil
 			}
 			return TextResult(string(data)), nil
 		}, ReadOnly())

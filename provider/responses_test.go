@@ -312,3 +312,85 @@ func TestBuildResponsesRequestBody_ReasoningMultimodalToolAndSchema(t *testing.T
 		t.Errorf("expected additionalProperties: false, got %+v", schemaMap)
 	}
 }
+
+func TestStreamResponses_Incomplete(t *testing.T) {
+	sseData := `event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"Partial answer"}
+
+event: response.incomplete
+data: {"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":100,"output_tokens":50,"input_tokens_details":{"cached_tokens":40}}}}
+`
+	var acc react.Accumulator
+	for ev, err := range StreamResponses(context.Background(), strings.NewReader(sseData)) {
+		if err != nil {
+			t.Fatalf("expected clean incomplete termination, got error: %v", err)
+		}
+		acc.Add(ev)
+	}
+	resp := acc.Response()
+	if resp.Message.Text() != "Partial answer" {
+		t.Fatalf("text = %q, want 'Partial answer'", resp.Message.Text())
+	}
+	if resp.StopReason != react.StopLength {
+		t.Fatalf("stop = %q, want %q", resp.StopReason, react.StopLength)
+	}
+	if resp.Usage.InputTokens != 100 || resp.Usage.OutputTokens != 50 || resp.Usage.CacheReadTokens != 40 {
+		t.Fatalf("unexpected usage: %+v", resp.Usage)
+	}
+}
+
+func TestParseResponsesResponse_FailedAndCachedTokens(t *testing.T) {
+	failedPayload := `{"id":"resp_fail","status":"failed","error":{"code":"server_error","message":"backend exploded"}}`
+	if _, err := ParseResponsesResponse(strings.NewReader(failedPayload)); err == nil || !strings.Contains(err.Error(), "backend exploded") {
+		t.Fatalf("expected api error for failed response, got: %v", err)
+	}
+
+	okPayload := `{
+		"id":"resp_ok",
+		"status":"completed",
+		"output":[{"type":"function_call","call_id":"fc_1","name":"ping","arguments":""}],
+		"usage":{"input_tokens":50,"output_tokens":10,"input_tokens_details":{"cached_tokens":30}}
+	}`
+	resp, err := ParseResponsesResponse(strings.NewReader(okPayload))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.Usage.CacheReadTokens != 30 {
+		t.Fatalf("cached tokens = %d, want 30", resp.Usage.CacheReadTokens)
+	}
+	if string(resp.Message.ToolCalls[0].Arguments) != "{}" {
+		t.Fatalf("arguments = %q, want {}", string(resp.Message.ToolCalls[0].Arguments))
+	}
+}
+
+func TestStreamResponses_InitialAndDoneToolArgs(t *testing.T) {
+	sseData := `event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"c1","name":"eager","arguments":"{\"a\":1}"}}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":1,"item":{"type":"function_call","call_id":"c2","name":"done_only"}}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","output_index":1,"arguments":"{\"b\":2}"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"status":"completed"}}
+`
+	var acc react.Accumulator
+	for ev, err := range StreamResponses(context.Background(), strings.NewReader(sseData)) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		acc.Add(ev)
+	}
+	resp := acc.Response()
+	if len(resp.Message.ToolCalls) != 2 {
+		t.Fatalf("expected 2 tool calls, got %d", len(resp.Message.ToolCalls))
+	}
+	if string(resp.Message.ToolCalls[0].Arguments) != `{"a":1}` {
+		t.Fatalf("call 0 args = %q", string(resp.Message.ToolCalls[0].Arguments))
+	}
+	if string(resp.Message.ToolCalls[1].Arguments) != `{"b":2}` {
+		t.Fatalf("call 1 args = %q", string(resp.Message.ToolCalls[1].Arguments))
+	}
+}

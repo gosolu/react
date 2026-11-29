@@ -15,6 +15,7 @@ import (
 	"math/rand/v2"
 	"net"
 	"net/http"
+	neturl "net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -80,26 +81,67 @@ type Config struct {
 	Client      Client // defaults to DefaultClient when nil
 }
 
-// DefaultClient is the default remote Client implementation with transport
-// timeouts and exponential-backoff retries on transient HTTP failures (429/5xx).
-var DefaultClient Client = &defaultClient{
-	httpClient: &http.Client{
+// ClientConfig configures a remote Client created by NewClient.
+type ClientConfig struct {
+	// HTTPClient is the underlying HTTP client. If nil, a default client with
+	// dial/TLS/idle timeouts (and no ResponseHeaderTimeout cap, so callers control
+	// request deadlines via context / WithModelTimeout) is created.
+	HTTPClient *http.Client
+	// MaxRetries is the maximum number of retry attempts on transient errors
+	// (429, 5xx, or transport failures). Zero uses the default (2); negative disables retries.
+	MaxRetries int
+	// BaseDelay is the initial exponential backoff delay (default 500ms).
+	BaseDelay time.Duration
+	// MaxDelay caps the backoff and Retry-After wait duration (default 10s).
+	MaxDelay time.Duration
+}
+
+// NewClient constructs a remote Client with configurable HTTP transport and retry policy.
+func NewClient(cfg ClientConfig) Client {
+	httpClient := cfg.HTTPClient
+	if httpClient == nil {
+		httpClient = newDefaultHTTPClient()
+	}
+	maxRetries := cfg.MaxRetries
+	if maxRetries == 0 {
+		maxRetries = 2
+	} else if maxRetries < 0 {
+		maxRetries = 0
+	}
+	baseDelay := cfg.BaseDelay
+	if baseDelay <= 0 {
+		baseDelay = 500 * time.Millisecond
+	}
+	maxDelay := cfg.MaxDelay
+	if maxDelay <= 0 {
+		maxDelay = 10 * time.Second
+	}
+	return &defaultClient{
+		httpClient: httpClient,
+		maxRetries: maxRetries,
+		baseDelay:  baseDelay,
+		maxDelay:   maxDelay,
+	}
+}
+
+func newDefaultHTTPClient() *http.Client {
+	return &http.Client{
 		Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
 			DialContext: (&net.Dialer{
 				Timeout:   30 * time.Second,
 				KeepAlive: 30 * time.Second,
 			}).DialContext,
-			ResponseHeaderTimeout: 60 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			IdleConnTimeout:       90 * time.Second,
 			ExpectContinueTimeout: 1 * time.Second,
 		},
-	},
-	maxRetries: 2,
-	baseDelay:  500 * time.Millisecond,
-	maxDelay:   10 * time.Second,
+	}
 }
+
+// DefaultClient is the default remote Client implementation with transport
+// timeouts and exponential-backoff retries on transient HTTP failures (429/5xx).
+var DefaultClient Client = NewClient(ClientConfig{})
 
 type defaultClient struct {
 	httpClient *http.Client
@@ -146,9 +188,7 @@ func (c *defaultClient) Post(ctx context.Context, url string, headers map[string
 				return nil, apiErr
 			}
 			lastErr = apiErr
-			if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil && s > 0 {
-				wait = time.Duration(s) * time.Second
-			}
+			wait = parseRetryAfter(resp.Header.Get("Retry-After"), time.Now())
 		}
 
 		if attempt >= c.maxRetries {
@@ -165,6 +205,22 @@ func (c *defaultClient) Post(ctx context.Context, url string, headers map[string
 		case <-time.After(wait):
 		}
 	}
+}
+
+func parseRetryAfter(val string, now time.Time) time.Duration {
+	val = strings.TrimSpace(val)
+	if val == "" {
+		return 0
+	}
+	if s, err := strconv.Atoi(val); err == nil && s > 0 {
+		return time.Duration(s) * time.Second
+	}
+	if t, err := http.ParseTime(val); err == nil {
+		if d := t.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 func (c *defaultClient) Stream(ctx context.Context, url string, headers map[string]string, body io.Reader) iter.Seq2[SSEEvent, error] {
@@ -250,19 +306,29 @@ func (c Config) StreamJSON(ctx context.Context, providerName, url string, header
 // ResolveOpenAIEndpoint returns the endpoint URL for OpenAI-compatible
 // Chat Completions (/chat/completions) or Responses (/responses) APIs.
 func ResolveOpenAIEndpoint(baseURL string, apiType APIType) string {
-	baseURL = strings.TrimRight(baseURL, "/")
-	if apiType == APITypeResponses {
-		baseURL = strings.TrimSuffix(baseURL, "/chat/completions")
-		if strings.HasSuffix(baseURL, "/responses") {
-			return baseURL
+	if strings.Contains(baseURL, "?") {
+		if u, err := neturl.Parse(baseURL); err == nil {
+			u.Path = resolveOpenAIPath(u.Path, apiType)
+			return u.String()
 		}
-		return baseURL + "/responses"
 	}
-	baseURL = strings.TrimSuffix(baseURL, "/responses")
-	if strings.HasSuffix(baseURL, "/chat/completions") {
-		return baseURL
+	return resolveOpenAIPath(baseURL, apiType)
+}
+
+func resolveOpenAIPath(p string, apiType APIType) string {
+	p = strings.TrimRight(p, "/")
+	if apiType == APITypeResponses {
+		p = strings.TrimSuffix(p, "/chat/completions")
+		if strings.HasSuffix(p, "/responses") {
+			return p
+		}
+		return p + "/responses"
 	}
-	return baseURL + "/chat/completions"
+	p = strings.TrimSuffix(p, "/responses")
+	if strings.HasSuffix(p, "/chat/completions") {
+		return p
+	}
+	return p + "/chat/completions"
 }
 
 // GenerateOpenAICompat executes a non-streaming request against an OpenAI-compatible

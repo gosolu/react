@@ -33,7 +33,16 @@ type ToolExecutor struct {
 // model can react to them. onDone (optional) is invoked once per call as it
 // completes and receives a pointer to the stored result, so it may mutate it;
 // calls to onDone are serialized.
+type indexedToolHandler func(ctx context.Context, index int, call ToolCall) (ToolCall, ToolResult, error)
+
 func (e ToolExecutor) Run(ctx context.Context, calls []ToolCall, isSequential func(name string) bool, h ToolHandler, onDone func(i int, cr *ToolCallResult)) []ToolCallResult {
+	return e.runIndexed(ctx, calls, isSequential, func(ctx context.Context, _ int, call ToolCall) (ToolCall, ToolResult, error) {
+		res, err := h(ctx, call)
+		return call, res, err
+	}, onDone)
+}
+
+func (e ToolExecutor) runIndexed(ctx context.Context, calls []ToolCall, isSequential func(name string) bool, h indexedToolHandler, onDone func(i int, cr *ToolCallResult)) []ToolCallResult {
 	results := make([]ToolCallResult, len(calls))
 	maxPar := e.MaxParallel
 	if maxPar <= 0 {
@@ -43,7 +52,7 @@ func (e ToolExecutor) Run(ctx context.Context, calls []ToolCall, isSequential fu
 	var doneMu sync.Mutex
 
 	runOne := func(i int) {
-		results[i] = e.exec(ctx, calls[i], h)
+		results[i] = e.execIndexed(ctx, i, calls[i], h)
 		if onDone != nil {
 			doneMu.Lock()
 			onDone(i, &results[i])
@@ -96,13 +105,13 @@ func (e ToolExecutor) Run(ctx context.Context, calls []ToolCall, isSequential fu
 	return results
 }
 
-func (e ToolExecutor) exec(ctx context.Context, call ToolCall, h ToolHandler) (cr ToolCallResult) {
+func (e ToolExecutor) execIndexed(ctx context.Context, index int, call ToolCall, h indexedToolHandler) (cr ToolCallResult) {
 	start := time.Now()
 	cr.Call = call
 	defer func() {
 		if r := recover(); r != nil {
-			cr.Err = fmt.Errorf("tool %q panicked: %v\n%s", call.Name, r, debug.Stack())
-			cr.Result = ErrorResult(fmt.Sprintf("Error: tool %q panicked: %v", call.Name, r))
+			cr.Err = fmt.Errorf("tool %q panicked: %v\n%s", cr.Call.Name, r, debug.Stack())
+			cr.Result = ErrorResult(fmt.Sprintf("Error: tool %q panicked: %v", cr.Call.Name, r))
 		}
 		cr.Duration = time.Since(start)
 	}()
@@ -113,6 +122,7 @@ func (e ToolExecutor) exec(ctx context.Context, call ToolCall, h ToolHandler) (c
 	}
 
 	type outcome struct {
+		call  ToolCall
 		res   ToolResult
 		err   error
 		panic any
@@ -121,6 +131,7 @@ func (e ToolExecutor) exec(ctx context.Context, call ToolCall, h ToolHandler) (c
 	done := make(chan outcome, 1)
 	go func() {
 		var o outcome
+		o.call = call
 		defer func() {
 			if r := recover(); r != nil {
 				o.panic = r
@@ -128,7 +139,7 @@ func (e ToolExecutor) exec(ctx context.Context, call ToolCall, h ToolHandler) (c
 			}
 			done <- o
 		}()
-		o.res, o.err = h(ctx, call)
+		o.call, o.res, o.err = h(ctx, index, call)
 	}()
 
 	var (
@@ -137,9 +148,12 @@ func (e ToolExecutor) exec(ctx context.Context, call ToolCall, h ToolHandler) (c
 	)
 	select {
 	case o := <-done:
+		if o.call.ID != "" || o.call.Name != "" || len(o.call.Arguments) > 0 {
+			cr.Call = o.call
+		}
 		if o.panic != nil {
-			cr.Err = fmt.Errorf("tool %q panicked: %v\n%s", call.Name, o.panic, o.stack)
-			cr.Result = ErrorResult(fmt.Sprintf("Error: tool %q panicked: %v", call.Name, o.panic))
+			cr.Err = fmt.Errorf("tool %q panicked: %v\n%s", cr.Call.Name, o.panic, o.stack)
+			cr.Result = ErrorResult(fmt.Sprintf("Error: tool %q panicked: %v", cr.Call.Name, o.panic))
 			return cr
 		}
 		res, err = o.res, o.err
