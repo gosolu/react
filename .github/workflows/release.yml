@@ -57,31 +57,19 @@ jobs:
             "linux/arm64"
             "darwin/amd64"
             "darwin/arm64"
-            "windows/amd64"
-            "windows/arm64"
           )
 
           for target in "${targets[@]}"; do
             goos="${target%/*}"
             goarch="${target#*/}"
-            bin="react"
-            if [ "$goos" = "windows" ]; then
-              bin="react.exe"
-            fi
-
             stage="dist/stage_${goos}_${goarch}"
             archive="react_${tag}_${goos}_${goarch}"
             mkdir -p "$stage"
 
             CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" \
-              go build -trimpath -ldflags="-s -w" -o "${stage}/${bin}" ./cmd/react
+              go build -trimpath -ldflags="-s -w" -o "${stage}/react" ./cmd/react
             cp LICENSE README.md "$stage/"
-
-            if [ "$goos" = "windows" ]; then
-              (cd "$stage" && zip -q "../${archive}.zip" "$bin" LICENSE README.md)
-            else
-              tar -C "$stage" -czf "dist/${archive}.tar.gz" "$bin" LICENSE README.md
-            fi
+            tar -C "$stage" -czf "dist/${archive}.tar.gz" react LICENSE README.md
           done
 
           rm -rf dist/stage_*
