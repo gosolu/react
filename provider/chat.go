@@ -30,6 +30,9 @@ func BuildChatCompletionsRequestBody(req *react.Request, stream bool) map[string
 	if req.Temperature != nil {
 		body["temperature"] = *req.Temperature
 	}
+	if req.ReasoningEffort != "" && body["reasoning_effort"] == nil && body["reasoning"] == nil {
+		body["reasoning_effort"] = string(req.ReasoningEffort)
+	}
 	if req.ResponseFormat != nil && body["response_format"] == nil {
 		body["response_format"] = buildChatResponseFormat(req.ResponseFormat)
 	}
@@ -61,6 +64,9 @@ func BuildChatCompletionsRequestBody(req *react.Request, stream bool) map[string
 			}
 			if m.Reasoning != "" {
 				msgObj["reasoning_content"] = m.Reasoning
+			}
+			if len(m.ReasoningDetails) > 0 {
+				msgObj["reasoning_details"] = m.ReasoningDetails
 			}
 			if len(m.ToolCalls) > 0 {
 				tcs := make([]map[string]any, 0, len(m.ToolCalls))
@@ -360,7 +366,8 @@ type chatUsageWire struct {
 	PromptCacheHitTokens  int `json:"prompt_cache_hit_tokens"`
 	PromptCacheMissTokens int `json:"prompt_cache_miss_tokens"`
 	PromptTokensDetails   *struct {
-		CachedTokens int `json:"cached_tokens"`
+		CachedTokens     int `json:"cached_tokens"`
+		CacheWriteTokens int `json:"cache_write_tokens"`
 	} `json:"prompt_tokens_details"`
 }
 
@@ -372,21 +379,33 @@ func (u *chatUsageWire) toUsage() react.Usage {
 	if cached == 0 && u.PromptTokensDetails != nil {
 		cached = u.PromptTokensDetails.CachedTokens
 	}
+	cacheWrite := u.PromptCacheMissTokens
+	if cacheWrite == 0 && u.PromptTokensDetails != nil {
+		cacheWrite = u.PromptTokensDetails.CacheWriteTokens
+	}
 	return react.Usage{
 		InputTokens:      u.PromptTokens,
 		OutputTokens:     u.CompletionTokens,
 		CacheReadTokens:  cached,
-		CacheWriteTokens: u.PromptCacheMissTokens,
+		CacheWriteTokens: cacheWrite,
 	}
+}
+
+type chatErrorWire struct {
+	Message string `json:"message"`
+	Type    string `json:"type"`
+	Code    any    `json:"code"`
 }
 
 // ChatCompletionResponse represents an OpenAI-compatible /chat/completions response body.
 type ChatCompletionResponse struct {
 	Choices []struct {
 		Message struct {
-			Role             string `json:"role"`
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
+			Role             string            `json:"role"`
+			Content          string            `json:"content"`
+			ReasoningContent string            `json:"reasoning_content"`
+			Reasoning        string            `json:"reasoning"`
+			ReasoningDetails []json.RawMessage `json:"reasoning_details"`
 			ToolCalls        []struct {
 				ID       string `json:"id"`
 				Function struct {
@@ -398,16 +417,19 @@ type ChatCompletionResponse struct {
 		} `json:"message"`
 		FinishReason string `json:"finish_reason"`
 	} `json:"choices"`
-	Usage chatUsageWire `json:"usage"`
+	Usage chatUsageWire  `json:"usage"`
+	Error *chatErrorWire `json:"error"`
 }
 
 // ChatCompletionChunk represents a single SSE chunk from /chat/completions.
 type ChatCompletionChunk struct {
 	Choices []struct {
 		Delta struct {
-			Role             string `json:"role"`
-			Content          string `json:"content"`
-			ReasoningContent string `json:"reasoning_content"`
+			Role             string            `json:"role"`
+			Content          string            `json:"content"`
+			ReasoningContent string            `json:"reasoning_content"`
+			Reasoning        string            `json:"reasoning"`
+			ReasoningDetails []json.RawMessage `json:"reasoning_details"`
 			ToolCalls        []struct {
 				Index    int    `json:"index"`
 				ID       string `json:"id"`
@@ -429,14 +451,36 @@ func ParseChatCompletionsResponse(r io.Reader) (*react.Response, error) {
 	if err := json.NewDecoder(r).Decode(&chatResp); err != nil {
 		return nil, fmt.Errorf("chat completions: decode response: %w", err)
 	}
+	if chatResp.Error != nil && chatResp.Error.Message != "" {
+		if chatResp.Error.Type != "" {
+			return nil, fmt.Errorf("chat completions: api error: %s (%s)", chatResp.Error.Message, chatResp.Error.Type)
+		}
+		if chatResp.Error.Code != nil && chatResp.Error.Code != "" && chatResp.Error.Code != float64(0) {
+			return nil, fmt.Errorf("chat completions: api error: %s (code %v)", chatResp.Error.Message, chatResp.Error.Code)
+		}
+		return nil, fmt.Errorf("chat completions: api error: %s", chatResp.Error.Message)
+	}
 	if len(chatResp.Choices) == 0 {
 		return nil, fmt.Errorf("chat completions: empty choices returned")
 	}
 
 	choice := chatResp.Choices[0]
+	if choice.FinishReason == "error" {
+		return nil, fmt.Errorf("chat completions: upstream finished with error")
+	}
+	reasoning := choice.Message.ReasoningContent
+	if reasoning == "" {
+		reasoning = choice.Message.Reasoning
+	}
 	msg := react.Message{
 		Role:      react.RoleAssistant,
-		Reasoning: choice.Message.ReasoningContent,
+		Reasoning: reasoning,
+	}
+	if len(choice.Message.ReasoningDetails) > 0 {
+		msg.ReasoningDetails = make([]json.RawMessage, len(choice.Message.ReasoningDetails))
+		for i, rd := range choice.Message.ReasoningDetails {
+			msg.ReasoningDetails[i] = append(json.RawMessage(nil), rd...)
+		}
 	}
 	if choice.Message.Content != "" {
 		msg.Content = []react.Part{react.TextPart(choice.Message.Content)}
@@ -461,7 +505,7 @@ func ParseChatCompletionsResponse(r io.Reader) (*react.Response, error) {
 
 	return &react.Response{
 		Message:    msg,
-		Reasoning:  choice.Message.ReasoningContent,
+		Reasoning:  reasoning,
 		StopReason: stopReason,
 		Usage:      chatResp.Usage.toUsage(),
 	}, nil
@@ -512,8 +556,16 @@ func StreamChatCompletionsEvents(ctx context.Context, events iter.Seq2[SSEEvent,
 			}
 
 			choice := chunk.Choices[0]
-			if choice.Delta.ReasoningContent != "" {
-				if !yield(react.StreamEvent{Type: react.StreamReasoningDelta, Text: choice.Delta.ReasoningContent}, nil) {
+			reasoningDelta := choice.Delta.ReasoningContent
+			if reasoningDelta == "" {
+				reasoningDelta = choice.Delta.Reasoning
+			}
+			if reasoningDelta != "" || len(choice.Delta.ReasoningDetails) > 0 {
+				if !yield(react.StreamEvent{
+					Type:             react.StreamReasoningDelta,
+					Text:             reasoningDelta,
+					ReasoningDetails: choice.Delta.ReasoningDetails,
+				}, nil) {
 					return
 				}
 			}
@@ -552,6 +604,10 @@ func StreamChatCompletionsEvents(ctx context.Context, events iter.Seq2[SSEEvent,
 				}
 			}
 			if choice.FinishReason != "" {
+				if choice.FinishReason == "error" {
+					yield(react.StreamEvent{}, fmt.Errorf("provider stream error: upstream finished with error"))
+					return
+				}
 				finishedCleanly = true
 				stopReason := MapFinishReason(choice.FinishReason)
 				if len(seenTools) > 0 && stopReason == react.StopEnd {

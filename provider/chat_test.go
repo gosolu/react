@@ -187,3 +187,83 @@ func TestParseChatCompletionsEmptyArguments(t *testing.T) {
 		t.Fatalf("expected valid empty JSON object arguments, got %q", string(resp.Message.ToolCalls[0].Arguments))
 	}
 }
+
+func TestBuildChatCompletionsReasoningEffortAndDetails(t *testing.T) {
+	detail := json.RawMessage(`{"type":"reasoning.text","text":"step 1","signature":"sig"}`)
+	body := BuildChatCompletionsRequestBody(&react.Request{
+		Model:           "o3-mini",
+		ReasoningEffort: react.ReasoningEffortHigh,
+		Messages: []react.Message{
+			react.UserText("solve"),
+			{
+				Role:             react.RoleAssistant,
+				Reasoning:        "step 1",
+				ReasoningDetails: []json.RawMessage{detail},
+				ToolCalls:        []react.ToolCall{{ID: "c1", Name: "calc", Arguments: json.RawMessage(`{}`)}},
+			},
+			react.ToolResultMessage("c1", "calc", []react.Part{react.TextPart("ok")}, false),
+		},
+	}, false)
+
+	if body["reasoning_effort"] != "high" {
+		t.Fatalf("reasoning_effort = %v, want high", body["reasoning_effort"])
+	}
+	msgs := body["messages"].([]map[string]any)
+	asst := msgs[1]
+	details, ok := asst["reasoning_details"].([]json.RawMessage)
+	if !ok || len(details) != 1 || string(details[0]) != string(detail) {
+		t.Fatalf("assistant reasoning_details = %#v", asst["reasoning_details"])
+	}
+
+	// Extra["reasoning"] suppresses top-level reasoning_effort.
+	bodyWithExtra := BuildChatCompletionsRequestBody(&react.Request{
+		Model:           "o3-mini",
+		ReasoningEffort: react.ReasoningEffortHigh,
+		Extra:           map[string]any{"reasoning": map[string]any{"max_tokens": 1024}},
+		Messages:        []react.Message{react.UserText("solve")},
+	}, false)
+	if _, exists := bodyWithExtra["reasoning_effort"]; exists {
+		t.Fatalf("expected reasoning_effort omitted when Extra[reasoning] is set: %+v", bodyWithExtra)
+	}
+}
+
+func TestParseChatCompletionsErrorsReasoningAndCacheWrite(t *testing.T) {
+	if _, err := ParseChatCompletionsResponse(strings.NewReader(`{"error":{"code":503,"message":"upstream error"}}`)); err == nil || !strings.Contains(err.Error(), "upstream error") {
+		t.Fatalf("expected upstream error, got %v", err)
+	}
+	if _, err := ParseChatCompletionsResponse(strings.NewReader(`{"choices":[{"message":{"content":"partial"},"finish_reason":"error"}]}`)); err == nil || !strings.Contains(err.Error(), "upstream finished with error") {
+		t.Fatalf("expected upstream finished with error, got %v", err)
+	}
+
+	payload := `{
+		"choices":[{"message":{"content":"done","reasoning":"thought"},"finish_reason":"stop"}],
+		"usage":{"prompt_tokens":50,"completion_tokens":10,"prompt_tokens_details":{"cached_tokens":20,"cache_write_tokens":15}}
+	}`
+	resp, err := ParseChatCompletionsResponse(strings.NewReader(payload))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if resp.Reasoning != "thought" || resp.Message.Reasoning != "thought" {
+		t.Fatalf("reasoning = %q / %q", resp.Reasoning, resp.Message.Reasoning)
+	}
+	if resp.Usage.CacheReadTokens != 20 || resp.Usage.CacheWriteTokens != 15 {
+		t.Fatalf("unexpected cache usage: %+v", resp.Usage)
+	}
+}
+
+func TestStreamChatCompletions_FinishReasonError(t *testing.T) {
+	sseData := `data: {"choices":[{"delta":{"content":"Partial"}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"error"}]}
+`
+	var errFound error
+	for _, err := range StreamChatCompletions(context.Background(), strings.NewReader(sseData)) {
+		if err != nil {
+			errFound = err
+			break
+		}
+	}
+	if errFound == nil || !strings.Contains(errFound.Error(), "upstream finished with error") {
+		t.Fatalf("expected upstream finished with error, got %v", errFound)
+	}
+}

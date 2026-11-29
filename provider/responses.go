@@ -28,6 +28,9 @@ func BuildResponsesRequestBody(req *react.Request, stream bool) map[string]any {
 	if req.Temperature != nil {
 		body["temperature"] = *req.Temperature
 	}
+	if req.ReasoningEffort != "" && body["reasoning"] == nil {
+		body["reasoning"] = map[string]any{"effort": string(req.ReasoningEffort)}
+	}
 	if req.System != "" {
 		body["instructions"] = req.System
 	}

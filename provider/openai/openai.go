@@ -4,11 +4,6 @@
 package openai
 
 import (
-	"context"
-	"iter"
-	"strings"
-
-	"github.com/gosolu/react"
 	"github.com/gosolu/react/provider"
 )
 
@@ -17,35 +12,19 @@ const DefaultBaseURL = "https://api.openai.com/v1"
 
 // Provider implements react.Provider for OpenAI and compatible APIs.
 type Provider struct {
-	cfg provider.Config
+	*provider.OpenAICompat
 }
 
-// New creates a new OpenAI provider.
+// New creates a new OpenAI provider. When cfg.APIType is unset, it defaults to
+// the Chat Completions API (/chat/completions).
 func New(cfg provider.Config) *Provider {
-	if cfg.BaseURL == "" {
-		cfg.BaseURL = DefaultBaseURL
+	return &Provider{
+		OpenAICompat: provider.NewOpenAICompat("openai", DefaultBaseURL, cfg, nil),
 	}
-	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
-	return &Provider{cfg: cfg}
 }
 
 // NewResponses creates a new OpenAI provider configured to use the Responses API.
 func NewResponses(cfg provider.Config) *Provider {
 	cfg.APIType = provider.APITypeResponses
 	return New(cfg)
-}
-
-// Name implements react.Provider.
-func (p *Provider) Name() string {
-	return "openai"
-}
-
-// Generate implements react.Provider (non-streaming).
-func (p *Provider) Generate(ctx context.Context, req *react.Request) (*react.Response, error) {
-	return p.cfg.GenerateOpenAICompat(ctx, p.Name(), req, p.cfg.BearerHeaders(nil))
-}
-
-// Stream implements react.Provider (server-sent events).
-func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[react.StreamEvent, error] {
-	return p.cfg.StreamOpenAICompat(ctx, p.Name(), req, p.cfg.BearerHeaders(nil))
 }

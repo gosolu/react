@@ -313,6 +313,10 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		if rcfg.responseFormat != nil {
 			respFmt = rcfg.responseFormat
 		}
+		reasoningEffort := a.cfg.reasoningEffort
+		if rcfg.reasoningEffort != "" {
+			reasoningEffort = rcfg.reasoningEffort
+		}
 		var extra map[string]any
 		if len(a.cfg.extra) > 0 || len(rcfg.extra) > 0 {
 			extra = make(map[string]any, len(a.cfg.extra)+len(rcfg.extra))
@@ -320,14 +324,15 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			maps.Copy(extra, rcfg.extra)
 		}
 		req := &Request{
-			Model:          model,
-			System:         a.system,
-			Messages:       msgs,
-			Tools:          specs,
-			MaxTokens:      a.cfg.maxTokens,
-			Temperature:    a.cfg.temperature,
-			ResponseFormat: respFmt,
-			Extra:          extra,
+			Model:           model,
+			System:          a.system,
+			Messages:        msgs,
+			Tools:           specs,
+			MaxTokens:       a.cfg.maxTokens,
+			Temperature:     a.cfg.temperature,
+			ReasoningEffort: reasoningEffort,
+			ResponseFormat:  respFmt,
+			Extra:           extra,
 		}
 		// A forced tool choice applies to the first turn only, otherwise the
 		// model could never produce a final answer.

@@ -6,11 +6,6 @@
 package deepseek
 
 import (
-	"context"
-	"iter"
-	"strings"
-
-	"github.com/gosolu/react"
 	"github.com/gosolu/react/provider"
 )
 
@@ -26,35 +21,19 @@ const (
 
 // Provider implements react.Provider for the DeepSeek API.
 type Provider struct {
-	cfg provider.Config
+	*provider.OpenAICompat
 }
 
-// New creates a new DeepSeek provider.
+// New creates a new DeepSeek provider. When cfg.APIType is unset, it defaults
+// to the Chat Completions API (/chat/completions).
 func New(cfg provider.Config) *Provider {
-	if cfg.BaseURL == "" {
-		cfg.BaseURL = DefaultBaseURL
+	return &Provider{
+		OpenAICompat: provider.NewOpenAICompat("deepseek", DefaultBaseURL, cfg, nil),
 	}
-	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
-	return &Provider{cfg: cfg}
 }
 
 // NewResponses creates a new DeepSeek provider configured to use the Responses API.
 func NewResponses(cfg provider.Config) *Provider {
 	cfg.APIType = provider.APITypeResponses
 	return New(cfg)
-}
-
-// Name implements react.Provider.
-func (p *Provider) Name() string {
-	return "deepseek"
-}
-
-// Generate implements react.Provider (non-streaming).
-func (p *Provider) Generate(ctx context.Context, req *react.Request) (*react.Response, error) {
-	return p.cfg.GenerateOpenAICompat(ctx, p.Name(), req, p.cfg.BearerHeaders(nil))
-}
-
-// Stream implements react.Provider (server-sent events).
-func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[react.StreamEvent, error] {
-	return p.cfg.StreamOpenAICompat(ctx, p.Name(), req, p.cfg.BearerHeaders(nil))
 }

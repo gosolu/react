@@ -32,6 +32,20 @@ const (
 	ToolChoiceRequired = "required"
 )
 
+// ReasoningEffort constrains how much internal reasoning/thinking a model
+// performs before answering. Supported tiers are model-dependent.
+type ReasoningEffort string
+
+const (
+	ReasoningEffortNone    ReasoningEffort = "none"
+	ReasoningEffortMinimal ReasoningEffort = "minimal"
+	ReasoningEffortLow     ReasoningEffort = "low"
+	ReasoningEffortMedium  ReasoningEffort = "medium"
+	ReasoningEffortHigh    ReasoningEffort = "high"
+	ReasoningEffortXHigh   ReasoningEffort = "xhigh"
+	ReasoningEffortMax     ReasoningEffort = "max"
+)
+
 // Usage reports token consumption.
 type Usage struct {
 	InputTokens      int `json:"input_tokens"`
@@ -64,14 +78,15 @@ type ResponseFormat struct {
 
 // Request is a provider-agnostic model request.
 type Request struct {
-	Model          string
-	System         string
-	Messages       []Message
-	Tools          []ToolSpec
-	ToolChoice     string // "", auto, none, required, or a tool name
-	MaxTokens      int
-	Temperature    *float64
-	ResponseFormat *ResponseFormat
+	Model           string
+	System          string
+	Messages        []Message
+	Tools           []ToolSpec
+	ToolChoice      string // "", auto, none, required, or a tool name
+	MaxTokens       int
+	Temperature     *float64
+	ReasoningEffort ReasoningEffort
+	ResponseFormat  *ResponseFormat
 	// Extra is merged into the provider's request body (provider-specific knobs).
 	Extra map[string]any
 }

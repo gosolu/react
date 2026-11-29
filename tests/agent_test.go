@@ -997,3 +997,67 @@ func TestFinalizeRepairsOrphanToolCallsPerID(t *testing.T) {
 	checkRepaired("store", hist)
 	checkRepaired("result.Messages", res.Messages)
 }
+
+func TestAgentReasoningEffortAndStreamDetailsRoundTrip(t *testing.T) {
+	var capturedEfforts []react.ReasoningEffort
+	var turn2Details []json.RawMessage
+
+	detail := json.RawMessage(`{"type":"reasoning.text","id":"rs_1","index":0,"text":"need to add","signature":"sig_1"}`)
+	turn := 0
+	p := mock.NewFunc(func(_ context.Context, req *react.Request) (*react.Response, error) {
+		turn++
+		capturedEfforts = append(capturedEfforts, req.ReasoningEffort)
+		if turn == 1 {
+			return &react.Response{
+				Message: react.Message{
+					Role:             react.RoleAssistant,
+					Reasoning:        "need to add",
+					ReasoningDetails: []json.RawMessage{detail},
+					ToolCalls:        []react.ToolCall{{ID: "c1", Name: "add", Arguments: json.RawMessage(`{"a":2,"b":3}`)}},
+				},
+				Reasoning:  "need to add",
+				StopReason: react.StopToolCall,
+			}, nil
+		}
+		for _, m := range req.Messages {
+			if m.Role == react.RoleAssistant && len(m.ReasoningDetails) > 0 {
+				turn2Details = m.ReasoningDetails
+			}
+		}
+		return &react.Response{
+			Message:    react.AssistantText("5"),
+			StopReason: react.StopEnd,
+		}, nil
+	})
+
+	add, _ := setupTestTools()
+	a, err := react.New(
+		react.WithProvider(p),
+		react.WithTools(add),
+		react.WithReasoningEffort(react.ReasoningEffortMedium),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Stream run using agent default ReasoningEffort; verifies ReasoningDetails survive into turn 2.
+	for _, err := range a.Stream(context.Background(), "s-reason", "2+3") {
+		if err != nil {
+			t.Fatalf("Stream failed: %v", err)
+		}
+	}
+	if len(capturedEfforts) != 2 || capturedEfforts[0] != react.ReasoningEffortMedium || capturedEfforts[1] != react.ReasoningEffortMedium {
+		t.Fatalf("captured agent default efforts = %v, want [medium medium]", capturedEfforts)
+	}
+	if len(turn2Details) != 1 || string(turn2Details[0]) != string(detail) {
+		t.Fatalf("turn 2 did not receive preserved ReasoningDetails: %s", turn2Details)
+	}
+
+	// Per-run override supersedes agent default.
+	if _, err := a.Run(context.Background(), "s-reason-2", "hi", react.WithRunReasoningEffort(react.ReasoningEffortHigh)); err != nil {
+		t.Fatalf("Run failed: %v", err)
+	}
+	if got := capturedEfforts[len(capturedEfforts)-1]; got != react.ReasoningEffortHigh {
+		t.Fatalf("run override effort = %q, want high", got)
+	}
+}

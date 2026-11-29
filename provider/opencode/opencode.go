@@ -10,8 +10,6 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
-	"iter"
-	"strings"
 
 	"github.com/gosolu/react"
 	"github.com/gosolu/react/provider"
@@ -53,19 +51,25 @@ const (
 
 // Provider implements react.Provider for OpenCode Go.
 type Provider struct {
-	cfg              provider.Config
-	defaultSessionID string
+	*provider.OpenAICompat
 }
 
-// New creates a new OpenCode Go provider.
+// New creates a new OpenCode Go provider. When cfg.APIType is unset, it
+// defaults to the Chat Completions API (/chat/completions).
 func New(cfg provider.Config) *Provider {
-	if cfg.BaseURL == "" {
-		cfg.BaseURL = DefaultBaseURL
+	defaultSessionID := generateUUID()
+	headerFn := func(ctx context.Context) map[string]string {
+		sessionID := defaultSessionID
+		if rc := react.RunContextFrom(ctx); rc != nil && rc.SessionID != "" {
+			sessionID = rc.SessionID
+		}
+		return map[string]string{
+			"User-Agent":  DefaultUserAgent,
+			HeaderSession: sessionID,
+		}
 	}
-	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
 	return &Provider{
-		cfg:              cfg,
-		defaultSessionID: generateUUID(),
+		OpenAICompat: provider.NewOpenAICompat("opencode-go", DefaultBaseURL, cfg, headerFn),
 	}
 }
 
@@ -73,32 +77,6 @@ func New(cfg provider.Config) *Provider {
 func NewResponses(cfg provider.Config) *Provider {
 	cfg.APIType = provider.APITypeResponses
 	return New(cfg)
-}
-
-// Name implements react.Provider.
-func (p *Provider) Name() string {
-	return "opencode-go"
-}
-
-// Generate implements react.Provider (non-streaming).
-func (p *Provider) Generate(ctx context.Context, req *react.Request) (*react.Response, error) {
-	return p.cfg.GenerateOpenAICompat(ctx, p.Name(), req, p.headers(ctx))
-}
-
-// Stream implements react.Provider (server-sent events).
-func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[react.StreamEvent, error] {
-	return p.cfg.StreamOpenAICompat(ctx, p.Name(), req, p.headers(ctx))
-}
-
-func (p *Provider) headers(ctx context.Context) map[string]string {
-	sessionID := p.defaultSessionID
-	if rc := react.RunContextFrom(ctx); rc != nil && rc.SessionID != "" {
-		sessionID = rc.SessionID
-	}
-	return p.cfg.BearerHeaders(map[string]string{
-		"User-Agent":  DefaultUserAgent,
-		HeaderSession: sessionID,
-	})
 }
 
 func generateUUID() string {

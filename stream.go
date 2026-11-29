@@ -1,6 +1,7 @@
 package react
 
 import (
+	"bytes"
 	"encoding/json"
 	"iter"
 	"strings"
@@ -29,8 +30,9 @@ const (
 type StreamEvent struct {
 	Type             StreamEventType
 	Text             string
-	Signature        string // cryptographic signature for reasoning (Anthropic)
-	RedactedThinking string // encrypted redacted thinking payload (Anthropic)
+	Signature        string            // cryptographic signature for reasoning (Anthropic)
+	RedactedThinking string            // encrypted redacted thinking payload (Anthropic)
+	ReasoningDetails []json.RawMessage // structured reasoning blocks (OpenRouter)
 	Index            int
 	ToolCallID       string
 	ToolName         string
@@ -45,6 +47,16 @@ type toolAcc struct {
 	args       strings.Builder
 }
 
+type reasoningDetailAcc struct {
+	typ      string
+	id       string
+	index    int
+	hasIndex bool
+	raw      json.RawMessage
+	fields   map[string]any
+	merged   bool
+}
+
 // Accumulator folds a sequence of StreamEvents into a Response.
 // The zero value is ready to use.
 type Accumulator struct {
@@ -52,6 +64,7 @@ type Accumulator struct {
 	reasoning        strings.Builder
 	reasoningSig     strings.Builder
 	redactedThinking []string
+	reasoningDetails []*reasoningDetailAcc
 	calls            []*toolAcc
 	byIndex          map[int]*toolAcc
 	usage            Usage
@@ -70,6 +83,9 @@ func (a *Accumulator) Add(ev StreamEvent) {
 		}
 		if ev.RedactedThinking != "" {
 			a.redactedThinking = append(a.redactedThinking, ev.RedactedThinking)
+		}
+		for _, rd := range ev.ReasoningDetails {
+			a.addReasoningDetail(rd)
 		}
 	case StreamToolCallStart:
 		c := a.call(ev.Index)
@@ -111,6 +127,87 @@ func (a *Accumulator) Add(ev StreamEvent) {
 	}
 }
 
+func (a *Accumulator) addReasoningDetail(raw json.RawMessage) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return
+	}
+	rawCopy := append(json.RawMessage(nil), trimmed...)
+	var fields map[string]any
+	if err := json.Unmarshal(rawCopy, &fields); err != nil || fields == nil {
+		a.reasoningDetails = append(a.reasoningDetails, &reasoningDetailAcc{raw: rawCopy})
+		return
+	}
+	typ, _ := fields["type"].(string)
+	id, _ := fields["id"].(string)
+	var idx int
+	var hasIdx bool
+	if f, ok := fields["index"].(float64); ok {
+		idx = int(f)
+		hasIdx = true
+	}
+
+	var target *reasoningDetailAcc
+	if typ != "" && hasIdx {
+		for _, existing := range a.reasoningDetails {
+			if existing.fields != nil && existing.typ == typ && existing.hasIndex && existing.index == idx &&
+				(existing.id == "" || id == "" || existing.id == id) {
+				target = existing
+				break
+			}
+		}
+	} else if typ != "" && id != "" {
+		for _, existing := range a.reasoningDetails {
+			if existing.fields != nil && existing.typ == typ && existing.id == id {
+				target = existing
+				break
+			}
+		}
+	}
+
+	if target == nil {
+		a.reasoningDetails = append(a.reasoningDetails, &reasoningDetailAcc{
+			typ:      typ,
+			id:       id,
+			index:    idx,
+			hasIndex: hasIdx,
+			raw:      rawCopy,
+			fields:   fields,
+		})
+		return
+	}
+
+	target.merged = true
+	if target.id == "" && id != "" {
+		target.id = id
+	}
+	for k, v := range fields {
+		if v == nil {
+			continue
+		}
+		switch k {
+		case "text", "summary", "data":
+			if s, ok := v.(string); ok && s != "" {
+				prev, _ := target.fields[k].(string)
+				target.fields[k] = prev + s
+			}
+		case "signature":
+			if s, ok := v.(string); ok && s != "" {
+				prev, _ := target.fields[k].(string)
+				if prev == "" {
+					target.fields[k] = s
+				} else if s != prev {
+					target.fields[k] = prev + s
+				}
+			}
+		default:
+			if existingVal, exists := target.fields[k]; !exists || existingVal == nil || existingVal == "" {
+				target.fields[k] = v
+			}
+		}
+	}
+}
+
 func (a *Accumulator) call(idx int) *toolAcc {
 	if a.byIndex == nil {
 		a.byIndex = map[int]*toolAcc{}
@@ -136,6 +233,20 @@ func (a *Accumulator) Response() *Response {
 	}
 	if len(a.redactedThinking) > 0 {
 		msg.RedactedThinking = append([]string(nil), a.redactedThinking...)
+	}
+	if len(a.reasoningDetails) > 0 {
+		msg.ReasoningDetails = make([]json.RawMessage, 0, len(a.reasoningDetails))
+		for _, rd := range a.reasoningDetails {
+			if !rd.merged || rd.fields == nil {
+				msg.ReasoningDetails = append(msg.ReasoningDetails, append(json.RawMessage(nil), rd.raw...))
+				continue
+			}
+			if b, err := json.Marshal(rd.fields); err == nil {
+				msg.ReasoningDetails = append(msg.ReasoningDetails, json.RawMessage(b))
+			} else {
+				msg.ReasoningDetails = append(msg.ReasoningDetails, append(json.RawMessage(nil), rd.raw...))
+			}
+		}
 	}
 	if t := a.text.String(); t != "" {
 		msg.Content = []Part{TextPart(t)}
@@ -196,6 +307,15 @@ func StreamResponse(resp *Response, chunkSize int) iter.Seq2[StreamEvent, error]
 				if !yield(StreamEvent{Type: StreamReasoningDelta, RedactedThinking: rt}, nil) {
 					return
 				}
+			}
+		}
+		if len(resp.Message.ReasoningDetails) > 0 {
+			details := make([]json.RawMessage, len(resp.Message.ReasoningDetails))
+			for i, rd := range resp.Message.ReasoningDetails {
+				details[i] = append(json.RawMessage(nil), rd...)
+			}
+			if !yield(StreamEvent{Type: StreamReasoningDelta, ReasoningDetails: details}, nil) {
+				return
 			}
 		}
 		if text := resp.Message.Text(); text != "" {

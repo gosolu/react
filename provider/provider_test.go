@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,8 @@ import (
 	"testing"
 	"time"
 	"unicode/utf8"
+
+	"github.com/gosolu/react"
 )
 
 func TestAPIErrorUTF8Truncation(t *testing.T) {
@@ -89,5 +92,67 @@ func TestResolveOpenAIEndpointQueryString(t *testing.T) {
 	wantResp := "https://my.openai.azure.com/openai/deployments/gpt4/responses?api-version=2025-01-01"
 	if gotResp != wantResp {
 		t.Fatalf("got %q, want %q", gotResp, wantResp)
+	}
+}
+
+func TestNewOpenAICompatDefaultsToChatCompletions(t *testing.T) {
+	var paths []string
+	var lastHeaders http.Header
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		lastHeaders = r.Header.Clone()
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/responses" {
+			_, _ = fmt.Fprintln(w, `{"id":"r1","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"resp"}]}]}`)
+			return
+		}
+		_, _ = fmt.Fprintln(w, `{"choices":[{"message":{"content":"chat"},"finish_reason":"stop"}]}`)
+	}))
+	defer ts.Close()
+
+	extra := map[string]string{"X-Custom": "from-extra", "X-Override": "extra-wins"}
+	p := NewOpenAICompat("custom-compat", ts.URL+"/", Config{
+		APIKey:      "secret",
+		ExtraHeader: extra,
+	}, func(_ context.Context) map[string]string {
+		return map[string]string{"X-Default": "def", "X-Override": "default-loses"}
+	})
+	// Mutating caller's ExtraHeader map must not affect the provider.
+	extra["X-Custom"] = "mutated"
+
+	if p.Name() != "custom-compat" {
+		t.Fatalf("Name() = %q, want custom-compat", p.Name())
+	}
+	resp, err := p.Generate(context.Background(), &react.Request{
+		Model:    "m1",
+		Messages: []react.Message{react.UserText("hi")},
+	})
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	if resp.Message.Text() != "chat" {
+		t.Fatalf("text = %q, want chat", resp.Message.Text())
+	}
+	if len(paths) != 1 || paths[0] != "/chat/completions" {
+		t.Fatalf("expected default /chat/completions, got %v", paths)
+	}
+	if lastHeaders.Get("X-Default") != "def" || lastHeaders.Get("X-Override") != "extra-wins" || lastHeaders.Get("X-Custom") != "from-extra" {
+		t.Fatalf("unexpected headers: %+v", lastHeaders)
+	}
+
+	pResp := NewOpenAICompat("custom-compat", ts.URL, Config{
+		APIKey:  "secret",
+		APIType: APITypeResponses,
+	}, nil)
+	resp2, err := pResp.Generate(context.Background(), &react.Request{
+		Model:    "m1",
+		Messages: []react.Message{react.UserText("hi")},
+	})
+	if err != nil {
+		t.Fatalf("Responses Generate failed: %v", err)
+	}
+	if resp2.Message.Text() != "resp" || paths[1] != "/responses" {
+		t.Fatalf("unexpected responses call: text=%q paths=%v", resp2.Message.Text(), paths)
 	}
 }

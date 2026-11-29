@@ -20,12 +20,14 @@ import (
 	"github.com/gosolu/react/provider/mock"
 	"github.com/gosolu/react/provider/openai"
 	"github.com/gosolu/react/provider/opencode"
+	"github.com/gosolu/react/provider/openrouter"
 )
 
 func main() {
-	providerFlag := flag.String("provider", "mock", "LLM provider: openai | anthropic | deepseek | opencode | gemini | mock")
+	providerFlag := flag.String("provider", "mock", "LLM provider: openai | anthropic | deepseek | opencode | openrouter | gemini | mock")
 	apiFlag := flag.String("api", "completions", "API protocol: completions | responses | interactions")
 	modelFlag := flag.String("model", "", "Model identifier (defaults to provider standard)")
+	reasoningEffortFlag := flag.String("reasoning-effort", "", "Reasoning effort: none | minimal | low | medium | high | xhigh | max")
 	baseURLFlag := flag.String("base-url", "", "Custom BaseURL (e.g. for Ollama / vLLM / local AI)")
 	streamFlag := flag.Bool("stream", true, "Enable streaming responses")
 	skillsDirFlag := flag.String("skills", "", "Path to skills directory")
@@ -89,6 +91,22 @@ func main() {
 			model = opencode.ModelDeepSeekV4Pro
 		}
 		p = opencode.New(cfg)
+	case "openrouter":
+		cfg.APIKey = os.Getenv("OPENROUTER_API_KEY")
+		if cfg.APIKey == "" {
+			fmt.Println("Warning: OPENROUTER_API_KEY environment variable is not set.")
+		}
+		if model == "" {
+			model = openrouter.ModelAuto
+		}
+		var orOpts []openrouter.Option
+		if ref := os.Getenv("OPENROUTER_HTTP_REFERER"); ref != "" {
+			orOpts = append(orOpts, openrouter.WithReferer(ref))
+		}
+		if title := os.Getenv("OPENROUTER_APP_TITLE"); title != "" {
+			orOpts = append(orOpts, openrouter.WithTitle(title))
+		}
+		p = openrouter.New(cfg, orOpts...)
 	case "gemini":
 		cfg.APIKey = os.Getenv("GEMINI_API_KEY")
 		if cfg.APIKey == "" {
@@ -106,7 +124,7 @@ func main() {
 			model = "mock-model"
 		}
 		p = mock.NewFunc(func(_ context.Context, req *react.Request) (*react.Response, error) {
-			reply := "Hello! I am running in mock offline mode. Configure --provider openai, anthropic, deepseek, opencode, or gemini for live models."
+			reply := "Hello! I am running in mock offline mode. Configure --provider openai, anthropic, deepseek, opencode, openrouter, or gemini for live models."
 			if len(req.Messages) > 1 {
 				last := req.Messages[len(req.Messages)-1].Text()
 				reply = fmt.Sprintf("[mock echo] %s", last)
@@ -158,6 +176,10 @@ func main() {
 		react.WithModel(model),
 		react.WithSystemPrompt(*systemPromptFlag),
 		react.WithPermission(react.DefaultPermissionPolicy(), remember),
+	}
+
+	if effort := strings.TrimSpace(*reasoningEffortFlag); effort != "" {
+		opts = append(opts, react.WithReasoningEffort(react.ReasoningEffort(effort)))
 	}
 
 	if *storeDirFlag != "" {

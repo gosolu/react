@@ -70,6 +70,10 @@ type Message struct {
 	// that must be echoed back unmodified in subsequent turns.
 	RedactedThinking []string `json:"redacted_thinking,omitempty"`
 
+	// ReasoningDetails holds structured provider reasoning blocks (e.g. OpenRouter reasoning_details)
+	// that must be preserved verbatim across multi-turn tool-calling requests.
+	ReasoningDetails []json.RawMessage `json:"reasoning_details,omitempty"`
+
 	// ToolCallID and Name are set on tool-result messages (Role == RoleTool).
 	ToolCallID string `json:"tool_call_id,omitempty"`
 	Name       string `json:"name,omitempty"`
@@ -109,6 +113,12 @@ func (m Message) Clone() Message {
 	}
 	if m.RedactedThinking != nil {
 		out.RedactedThinking = append([]string(nil), m.RedactedThinking...)
+	}
+	if m.ReasoningDetails != nil {
+		out.ReasoningDetails = make([]json.RawMessage, len(m.ReasoningDetails))
+		for i, rd := range m.ReasoningDetails {
+			out.ReasoningDetails[i] = append(json.RawMessage(nil), rd...)
+		}
 	}
 	return out
 }

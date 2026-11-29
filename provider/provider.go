@@ -382,6 +382,65 @@ func (c Config) StreamOpenAICompat(
 	return StreamChatCompletionsEvents(ctx, events)
 }
 
+// OpenAICompat is a reusable react.Provider implementation for any backend that
+// speaks the OpenAI Chat Completions (/chat/completions, default) and/or
+// Responses (/responses) API protocols.
+type OpenAICompat struct {
+	name    string
+	cfg     Config
+	headers func(ctx context.Context) map[string]string
+}
+
+var _ react.Provider = (*OpenAICompat)(nil)
+
+// NewOpenAICompat creates a provider backed by the shared Chat Completions
+// (default) and Responses API implementation.
+//
+// If cfg.BaseURL is empty, defaultBaseURL is used. If cfg.APIType is empty,
+// APITypeChatCompletions is selected by default. extraDefaults (optional)
+// returns per-request default headers merged beneath cfg.ExtraHeader.
+func NewOpenAICompat(
+	name string,
+	defaultBaseURL string,
+	cfg Config,
+	extraDefaults func(ctx context.Context) map[string]string,
+) *OpenAICompat {
+	if cfg.BaseURL == "" {
+		cfg.BaseURL = defaultBaseURL
+	}
+	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	if cfg.APIType == "" {
+		cfg.APIType = APITypeChatCompletions
+	}
+	cfg.ExtraHeader = maps.Clone(cfg.ExtraHeader)
+	return &OpenAICompat{
+		name:    name,
+		cfg:     cfg,
+		headers: extraDefaults,
+	}
+}
+
+// Name implements react.Provider.
+func (p *OpenAICompat) Name() string { return p.name }
+
+// Generate implements react.Provider (non-streaming).
+func (p *OpenAICompat) Generate(ctx context.Context, req *react.Request) (*react.Response, error) {
+	return p.cfg.GenerateOpenAICompat(ctx, p.name, req, p.resolveHeaders(ctx))
+}
+
+// Stream implements react.Provider (server-sent events).
+func (p *OpenAICompat) Stream(ctx context.Context, req *react.Request) iter.Seq2[react.StreamEvent, error] {
+	return p.cfg.StreamOpenAICompat(ctx, p.name, req, p.resolveHeaders(ctx))
+}
+
+func (p *OpenAICompat) resolveHeaders(ctx context.Context) map[string]string {
+	var defaults map[string]string
+	if p.headers != nil {
+		defaults = p.headers(ctx)
+	}
+	return p.cfg.BearerHeaders(defaults)
+}
+
 // HasImageParts reports whether parts contains at least one PartImage.
 func HasImageParts(parts []react.Part) bool {
 	for _, p := range parts {

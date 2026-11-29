@@ -33,6 +33,7 @@ type config struct {
 	budget            BudgetLimits
 	maxTokens         int
 	temperature       *float64
+	reasoningEffort   ReasoningEffort
 	maxDepth          int
 	strictSkills      bool
 	maxToolOutput     int
@@ -147,6 +148,11 @@ func WithMaxTokens(n int) Option { return func(c *config) { c.maxTokens = n } }
 // WithTemperature sets the sampling temperature.
 func WithTemperature(t float64) Option { return func(c *config) { c.temperature = &t } }
 
+// WithReasoningEffort sets the default reasoning effort tier for reasoning models.
+func WithReasoningEffort(effort ReasoningEffort) Option {
+	return func(c *config) { c.reasoningEffort = effort }
+}
+
 // WithMaxDepth bounds sub-agent nesting (default 3).
 func WithMaxDepth(n int) Option { return func(c *config) { c.maxDepth = n } }
 
@@ -184,14 +190,15 @@ func WithExtra(extra map[string]any) Option {
 type RunOption func(*runConfig)
 
 type runConfig struct {
-	parts          []Part
-	history        []Message
-	model          string
-	toolChoice     string
-	tools          []Tool
-	onEvent        func(Event)
-	responseFormat *ResponseFormat
-	extra          map[string]any
+	parts           []Part
+	history         []Message
+	model           string
+	toolChoice      string
+	tools           []Tool
+	onEvent         func(Event)
+	reasoningEffort ReasoningEffort
+	responseFormat  *ResponseFormat
+	extra           map[string]any
 }
 
 // WithInputParts appends extra content (e.g. images) to the user message.
@@ -221,6 +228,11 @@ func WithEventHandler(fn func(Event)) RunOption { return func(r *runConfig) { r.
 // WithRunResponseFormat overrides the structured output format for this run.
 func WithRunResponseFormat(rf ResponseFormat) RunOption {
 	return func(r *runConfig) { r.responseFormat = &rf }
+}
+
+// WithRunReasoningEffort overrides the reasoning effort tier for this run.
+func WithRunReasoningEffort(effort ReasoningEffort) RunOption {
+	return func(r *runConfig) { r.reasoningEffort = effort }
 }
 
 // WithRunResponseSchema constrains this run's final output to the JSON Schema derived from T.

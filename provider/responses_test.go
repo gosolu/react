@@ -394,3 +394,30 @@ data: {"type":"response.completed","response":{"status":"completed"}}
 		t.Fatalf("call 1 args = %q", string(resp.Message.ToolCalls[1].Arguments))
 	}
 }
+
+func TestBuildResponsesRequestBody_ReasoningEffort(t *testing.T) {
+	body := BuildResponsesRequestBody(&react.Request{
+		Model:           "o3-mini",
+		ReasoningEffort: react.ReasoningEffortXHigh,
+		Messages:        []react.Message{react.UserText("think hard")},
+	}, false)
+
+	rObj, ok := body["reasoning"].(map[string]any)
+	if !ok || rObj["effort"] != "xhigh" {
+		t.Fatalf("expected reasoning.effort=xhigh, got %#v", body["reasoning"])
+	}
+
+	// Extra["reasoning"] takes precedence over ReasoningEffort.
+	bodyOverride := BuildResponsesRequestBody(&react.Request{
+		Model:           "o3-mini",
+		ReasoningEffort: react.ReasoningEffortLow,
+		Extra: map[string]any{
+			"reasoning": map[string]any{"effort": "high", "summary": "detailed"},
+		},
+		Messages: []react.Message{react.UserText("think hard")},
+	}, false)
+	rObj2, ok := bodyOverride["reasoning"].(map[string]any)
+	if !ok || rObj2["effort"] != "high" || rObj2["summary"] != "detailed" {
+		t.Fatalf("expected Extra[reasoning] to win, got %#v", bodyOverride["reasoning"])
+	}
+}
