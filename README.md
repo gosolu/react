@@ -1,5 +1,7 @@
 # ReAct: Go Agent Core
 
+[![CI](https://github.com/gosolu/react/actions/workflows/ci.yml/badge.svg)](https://github.com/gosolu/react/actions/workflows/ci.yml)
+
 A modular, minimal-dependency AI agent core written from scratch in Go.
 
 Features a unified ReAct (Reasoning + Acting) loop with support for both streaming and non-streaming modes, typed tools with automatic JSON Schema generation, progressive disclosure skills, in-process plugins, lifecycle hooks, session memory, permission policies, and sub-agents.
