@@ -240,13 +240,13 @@ func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[rea
 }
 
 func (p *Provider) headers() map[string]string {
-	h := make(map[string]string, len(p.cfg.ExtraHeader)+3)
+	h := make(map[string]string, len(p.cfg.Headers)+3)
 	h["Content-Type"] = "application/json"
 	h["anthropic-version"] = DefaultVersion
 	if p.cfg.APIKey != "" {
 		h["x-api-key"] = p.cfg.APIKey
 	}
-	maps.Copy(h, p.cfg.ExtraHeader)
+	maps.Copy(h, p.cfg.Headers)
 	return h
 }
 

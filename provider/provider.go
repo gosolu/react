@@ -74,11 +74,11 @@ type Client interface {
 
 // Config is the unified configuration shared by all model providers.
 type Config struct {
-	APIKey      string
-	BaseURL     string
-	APIType     APIType
-	ExtraHeader map[string]string
-	Client      Client // defaults to DefaultClient when nil
+	APIKey  string
+	BaseURL string
+	APIType APIType
+	Headers map[string]string
+	Client  Client // defaults to DefaultClient when nil
 }
 
 // ClientConfig configures a remote Client created by NewClient.
@@ -252,15 +252,15 @@ func (c Config) client() Client {
 }
 
 // BearerHeaders builds a header map with Content-Type, Bearer Authorization (if APIKey is set),
-// any provider default headers, and c.ExtraHeader overrides.
+// any provider default headers, and c.Headers overrides.
 func (c Config) BearerHeaders(defaults map[string]string) map[string]string {
-	headers := make(map[string]string, len(defaults)+len(c.ExtraHeader)+2)
+	headers := make(map[string]string, len(defaults)+len(c.Headers)+2)
 	headers["Content-Type"] = "application/json"
 	if c.APIKey != "" {
 		headers["Authorization"] = "Bearer " + c.APIKey
 	}
 	maps.Copy(headers, defaults)
-	maps.Copy(headers, c.ExtraHeader)
+	maps.Copy(headers, c.Headers)
 	return headers
 }
 
@@ -398,7 +398,7 @@ var _ react.Provider = (*OpenAICompat)(nil)
 //
 // If cfg.BaseURL is empty, defaultBaseURL is used. If cfg.APIType is empty,
 // APITypeChatCompletions is selected by default. extraDefaults (optional)
-// returns per-request default headers merged beneath cfg.ExtraHeader.
+// returns per-request default headers merged beneath cfg.Headers.
 func NewOpenAICompat(
 	name string,
 	defaultBaseURL string,
@@ -412,7 +412,7 @@ func NewOpenAICompat(
 	if cfg.APIType == "" {
 		cfg.APIType = APITypeChatCompletions
 	}
-	cfg.ExtraHeader = maps.Clone(cfg.ExtraHeader)
+	cfg.Headers = maps.Clone(cfg.Headers)
 	return &OpenAICompat{
 		name:    name,
 		cfg:     cfg,

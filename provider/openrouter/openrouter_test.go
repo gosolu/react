@@ -30,7 +30,7 @@ func TestOpenRouterHeadersAndPrecedence(t *testing.T) {
 		provider.Config{
 			APIKey:  "or-test-key",
 			BaseURL: ts.URL,
-			ExtraHeader: map[string]string{
+			Headers: map[string]string{
 				HeaderTitle: "Overridden App",
 			},
 		},
@@ -61,7 +61,7 @@ func TestOpenRouterHeadersAndPrecedence(t *testing.T) {
 		t.Errorf("%s = %q, want https://example.com/app", HeaderReferer, got)
 	}
 	if got := capturedHeader.Get(HeaderTitle); got != "Overridden App" {
-		t.Errorf("%s = %q, want Overridden App (ExtraHeader override)", HeaderTitle, got)
+		t.Errorf("%s = %q, want Overridden App (Headers override)", HeaderTitle, got)
 	}
 	if got := capturedHeader.Get(HeaderCategories); got != "cli-agent,programming" {
 		t.Errorf("%s = %q, want cli-agent,programming", HeaderCategories, got)

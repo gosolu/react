@@ -113,12 +113,12 @@ func TestNewOpenAICompatDefaultsToChatCompletions(t *testing.T) {
 
 	extra := map[string]string{"X-Custom": "from-extra", "X-Override": "extra-wins"}
 	p := NewOpenAICompat("custom-compat", ts.URL+"/", Config{
-		APIKey:      "secret",
-		ExtraHeader: extra,
+		APIKey:  "secret",
+		Headers: extra,
 	}, func(_ context.Context) map[string]string {
 		return map[string]string{"X-Default": "def", "X-Override": "default-loses"}
 	})
-	// Mutating caller's ExtraHeader map must not affect the provider.
+	// Mutating caller's Headers map must not affect the provider.
 	extra["X-Custom"] = "mutated"
 
 	if p.Name() != "custom-compat" {
