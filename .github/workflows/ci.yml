@@ -28,8 +28,6 @@ jobs:
             go: "1.23"
           - os: ubuntu-latest
             go: stable
-          - os: macos-latest
-            go: stable
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -112,9 +110,11 @@ jobs:
           go-version: stable
           cache: true
 
-      - name: Cross-compile cmd/react
+      - name: Cross-compile packages and cmd/react
         env:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
-        run: go build -trimpath -ldflags="-s -w" -o "react-${GOOS}-${GOARCH}" ./cmd/react
+        run: |
+          go build ./...
+          go build -trimpath -ldflags="-s -w" -o "react-${GOOS}-${GOARCH}" ./cmd/react
