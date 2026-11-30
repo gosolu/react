@@ -560,3 +560,287 @@ func TestNonStrictSkillsSkipsSpecInvalidSkill(t *testing.T) {
 		t.Fatal("expected strict New to fail on spec-invalid skill")
 	}
 }
+
+func TestSkillFrontmatterAndYAMLParserEdgeCases(t *testing.T) {
+	t.Run("Frontmatter UnmarshalJSON errors and allowed_tools alias", func(t *testing.T) {
+		var fm Frontmatter
+		if err := json.Unmarshal([]byte(`{invalid`), &fm); err == nil {
+			t.Fatal("expected JSON unmarshal error")
+		}
+		if err := json.Unmarshal([]byte(`{"name":"a","description":"d","allowed_tools":"Read Bash(git:*)"}`), &fm); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(fm.AllowedTools) != 2 || fm.AllowedTools[0] != "Read" || fm.AllowedTools[1] != "Bash(git:*)" {
+			t.Fatalf("unexpected AllowedTools: %v", fm.AllowedTools)
+		}
+	})
+
+	t.Run("Frontmatter and Skill validation errors", func(t *testing.T) {
+		if err := (Frontmatter{Name: "Bad_Name", Description: "ok"}).Validate(); err == nil {
+			t.Fatal("expected invalid name error")
+		}
+		if err := (Frontmatter{Name: "ok"}).Validate(); err == nil {
+			t.Fatal("expected missing description error")
+		}
+		if err := (Frontmatter{Name: "ok", Description: strings.Repeat("a", 1025)}).Validate(); err == nil {
+			t.Fatal("expected long description error")
+		}
+		if err := (Frontmatter{Name: "ok", Description: "ok", Compatibility: strings.Repeat("c", 501)}).Validate(); err == nil {
+			t.Fatal("expected long compatibility error")
+		}
+		s := &Skill{Frontmatter: Frontmatter{Name: "Bad!", Description: "ok"}, dir: "Bad!"}
+		if err := s.Validate(); err == nil {
+			t.Fatal("expected Skill.Validate to fail on invalid frontmatter")
+		}
+	})
+
+	t.Run("Parse and splitFrontmatter edge cases", func(t *testing.T) {
+		if _, _, err := Parse([]byte("---")); err == nil {
+			t.Fatal("expected unterminated error for bare ---")
+		}
+		if _, _, err := Parse([]byte("---\nname: x\nno closing")); err == nil {
+			t.Fatal("expected unterminated error without closing ---")
+		}
+		// Closing delimiter at EOF with no trailing newline
+		fm, body, err := Parse([]byte("---\nname: eof-skill\ndescription: works\n---"))
+		if err != nil || fm.Name != "eof-skill" || body != "" {
+			t.Fatalf("unexpected EOF closing result: fm=%+v body=%q err=%v", fm, body, err)
+		}
+		// Non-mapping root (top-level sequence)
+		fm, _, err = Parse([]byte("---\n- item1\n- item2\n---\nbody"))
+		if err != nil || fm.Name != "" {
+			t.Fatalf("unexpected non-mapping root result: fm=%+v err=%v", fm, err)
+		}
+		// Empty / trivia-only frontmatter
+		if val, _ := parseYAMLBlock([]yamlLine{{isBlank: true}, {isComment: true}}, 0, 0); val != nil {
+			t.Fatalf("expected nil for trivia-only block, got %v", val)
+		}
+	})
+
+	t.Run("YAML complex structures: sequences, maps-in-seq, block scalars, tabs, flow sequences", func(t *testing.T) {
+		doc := `---
+name: complex-yaml
+description: >-
+  First line of folded
+  paragraph one.
+
+  Second paragraph here.
+license: |+
+  line1
+  	tabbed-line
+
+compatibility: |-
+  strip chomp
+extra_pipe: |
+  plain pipe
+extra_fold: >
+  fold plain
+extra_fold_keep: >+
+  fold keep
+
+"quoted:key": "hello \"world\""
+'single:key': 'it''s ok'
+bad_double: "unterminated\x
+empty_val:
+bool_false: off
+null_val: ~
+empty_flow: []
+flow_complex: ['a,b', "c\"d", [nested1, nested2], trailing]
+nested_seq:
+  -
+    - inner1
+    - inner2
+  - key1: val1
+    key2: val2
+  - simple
+    overindented
+  not_a_seq_item
+  invalid_no_colon
+	tab_indented_skip: ignored
+allowed_tools:
+  - Read
+  - Write
+---
+# Body`
+		fm, body, err := Parse([]byte(doc))
+		if err != nil {
+			t.Fatalf("Parse complex YAML failed: %v", err)
+		}
+		if fm.Name != "complex-yaml" || body != "# Body" {
+			t.Fatalf("unexpected name/body: %q / %q", fm.Name, body)
+		}
+		if !strings.Contains(fm.Description, "\n") {
+			t.Fatalf("expected folded paragraph newline in description: %q", fm.Description)
+		}
+		if fm.Metadata["quoted:key"] != `hello "world"` {
+			t.Fatalf("quoted:key = %v", fm.Metadata["quoted:key"])
+		}
+		if fm.Metadata["single:key"] != "it's ok" {
+			t.Fatalf("single:key = %v", fm.Metadata["single:key"])
+		}
+		if fm.Metadata["bool_false"] != false {
+			t.Fatalf("bool_false = %v", fm.Metadata["bool_false"])
+		}
+		if fm.Metadata["null_val"] != nil {
+			t.Fatalf("null_val = %v", fm.Metadata["null_val"])
+		}
+		if fm.Metadata["empty_val"] != "" {
+			t.Fatalf("empty_val = %v", fm.Metadata["empty_val"])
+		}
+		if len(fm.AllowedTools) != 2 {
+			t.Fatalf("AllowedTools = %v", fm.AllowedTools)
+		}
+
+		// Direct helper edge cases
+		if got := stripLeadingIndent("  \tabc", 4); got != "abc" {
+			t.Fatalf("stripLeadingIndent tab = %q", got)
+		}
+		if got := stripLeadingIndent("  ", 4); got != "" {
+			t.Fatalf("stripLeadingIndent short = %q", got)
+		}
+		if got := stripLeadingIndent("abc", 4); got != "abc" {
+			t.Fatalf("stripLeadingIndent no-indent = %q", got)
+		}
+		if got := parseYAMLScalar(""); got != "" {
+			t.Fatalf("parseYAMLScalar empty = %v", got)
+		}
+		if got := unquoteYAML(`"abc"`); got != "abc" {
+			t.Fatalf("unquoteYAML = %q", got)
+		}
+		if got := parseAllowedTools([]string{"Read", "Bash(git:*)"}); len(got) != 2 {
+			t.Fatalf("parseAllowedTools []string = %v", got)
+		}
+		if got := parseAllowedTools([]any{"Read", 42, nil}); len(got) != 2 {
+			t.Fatalf("parseAllowedTools []any = %v", got)
+		}
+		if got := parseAllowedTools(123); got != nil {
+			t.Fatalf("parseAllowedTools int = %v", got)
+		}
+		if got := splitAllowedToolsString("   "); got != nil {
+			t.Fatalf("splitAllowedToolsString empty = %v", got)
+		}
+		if got := splitAllowedToolsString(`"Bash(echo \"hi\")", 'Read(a b)', Write`); len(got) != 3 {
+			t.Fatalf("splitAllowedToolsString quoted/comma = %v", got)
+		}
+		AddSkillAllowedTools(nil, "Read") // nil RunContext is a safe no-op
+	})
+
+	t.Run("NewSkill, Files, Location, Symlink, Registry, and Skill Tools edge cases", func(t *testing.T) {
+		emptyFS := fstest.MapFS{}
+		if _, err := NewSkill(emptyFS, "missing"); err == nil {
+			t.Fatal("expected error for missing SKILL.md")
+		}
+		noDescFS := fstest.MapFS{
+			"nod/SKILL.md": {Data: []byte("---\nname: nod\n---\nbody")},
+		}
+		if _, err := NewSkill(noDescFS, "nod"); err == nil {
+			t.Fatal("expected error for missing description")
+		}
+
+		// Skill at root "." with hidden directory skipped
+		rootFS := fstest.MapFS{
+			"SKILL.md":          {Data: []byte("---\nname: root-skill\ndescription: at root\ncompatibility: linux\n---\nDo root work.")},
+			".hidden/secret.md": {Data: []byte("skip")},
+			"references/doc.md": {Data: []byte("doc")},
+			"assets/bin.dat":    {Data: []byte{0xff, 0xfe, 0xfd}},
+		}
+		s, err := NewSkill(rootFS, ".")
+		if err != nil {
+			t.Fatalf("NewSkill root failed: %v", err)
+		}
+		if s.Location() != "." {
+			t.Fatalf("Location() = %q", s.Location())
+		}
+		files, err := s.Files()
+		if err != nil {
+			t.Fatalf("Files() failed: %v", err)
+		}
+		for _, f := range files {
+			if strings.HasPrefix(f, ".hidden") {
+				t.Fatalf("hidden dir should have been skipped: %v", files)
+			}
+		}
+		if _, _, err := s.readFileLimit("does-not-exist.txt", 100); err == nil {
+			t.Fatal("expected error for missing file in readFileLimit")
+		}
+
+		// SkillDir missing directory returns nil, nil
+		if skills, err := SkillDir(filepath.Join(t.TempDir(), "does-not-exist")).Skills(); err != nil || len(skills) != 0 {
+			t.Fatalf("expected empty nil error for missing dir, got skills=%v err=%v", skills, err)
+		}
+
+		// checkSymlink with missing rootDir target
+		tmpDir := t.TempDir()
+		skillDir := filepath.Join(tmpDir, "disk-skill")
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillDir, FileName), []byte("---\nname: disk-skill\ndescription: on disk\n---\nbody"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		diskSkills, err := SkillDir(tmpDir).Skills()
+		if err != nil || len(diskSkills) != 1 {
+			t.Fatalf("SkillDir failed: %v %v", diskSkills, err)
+		}
+		if _, err := diskSkills[0].ReadFile("missing-file.txt"); err == nil {
+			t.Fatal("expected resolve error for missing file on disk")
+		}
+		// Broken rootDir
+		diskSkills[0].rootDir = filepath.Join(tmpDir, "nonexistent-root")
+		if _, err := diskSkills[0].ReadFile("SKILL.md"); err == nil {
+			t.Fatal("expected resolve root error")
+		}
+
+		// SkillFS with empty root "" (single skill at root), invalid single skill at root, and missing root dir
+		if list, err := SkillFS(rootFS, "").Skills(); err != nil || len(list) != 1 {
+			t.Fatalf("SkillFS empty root failed: %v %v", list, err)
+		}
+		badRootFS := fstest.MapFS{
+			"SKILL.md": {Data: []byte("no frontmatter")},
+		}
+		if _, err := SkillFS(badRootFS, ".").Skills(); err == nil {
+			t.Fatal("expected error for invalid skill at root")
+		}
+		if _, err := SkillFS(emptyFS, "no-such-dir").Skills(); err == nil {
+			t.Fatal("expected error for unreadable root dir")
+		}
+
+		// SkillRegistry zero-value Add, nil Add, Load nil source, duplicate Load
+		var zeroReg SkillRegistry
+		if err := zeroReg.Add(nil); err == nil {
+			t.Fatal("expected nil skill error")
+		}
+		if err := zeroReg.Add(s); err != nil {
+			t.Fatalf("zeroReg.Add failed: %v", err)
+		}
+		if err := zeroReg.Load(nil, SkillFS(rootFS, "")); err == nil {
+			t.Fatal("expected duplicate skill error on Load")
+		}
+
+		// Skill tools: activate_skill with Compatibility, already active, read_skill_file unknown skill & binary file
+		tools := zeroReg.Tools()
+		activate, readFile := tools[0], tools[1]
+
+		rc := &RunContext{}
+		ctx := WithRunContext(context.Background(), rc)
+		res, err := activate.Call(ctx, json.RawMessage(`{"name":"root-skill"}`))
+		if err != nil || !strings.Contains(res.Text(), "Compatibility: linux") {
+			t.Fatalf("unexpected activate output: %q %v", res.Text(), err)
+		}
+		// Second activation returns already-active notice
+		res2, err := activate.Call(ctx, json.RawMessage(`{"name":"root-skill"}`))
+		if err != nil || !strings.Contains(res2.Text(), "already active") {
+			t.Fatalf("unexpected second activate output: %q %v", res2.Text(), err)
+		}
+		// read_skill_file unknown skill
+		res3, err := readFile.Call(ctx, json.RawMessage(`{"name":"unknown","path":"references/doc.md"}`))
+		if err != nil || !res3.IsError || !strings.Contains(res3.Text(), "unknown skill") {
+			t.Fatalf("unexpected unknown skill read result: %+v %v", res3, err)
+		}
+		// read_skill_file binary file rejection
+		res4, err := readFile.Call(ctx, json.RawMessage(`{"name":"root-skill","path":"assets/bin.dat"}`))
+		if err != nil || !res4.IsError || !strings.Contains(res4.Text(), "binary file") {
+			t.Fatalf("unexpected binary file read result: %+v %v", res4, err)
+		}
+	})
+}

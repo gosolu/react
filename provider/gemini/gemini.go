@@ -40,6 +40,7 @@ func New(cfg provider.Config) *Provider {
 	if cfg.APIType == "" || cfg.APIType == provider.APITypeChatCompletions {
 		cfg.APIType = provider.APITypeInteractions
 	}
+	cfg.Headers = maps.Clone(cfg.Headers)
 	return &Provider{cfg: cfg}
 }
 
@@ -157,8 +158,11 @@ func parseDataURI(uri string) (mime, data string, ok bool) {
 		return "", "", false
 	}
 	mime = "image/jpeg"
-	if semi := strings.Index(header, ";"); semi > 5 {
-		mime = header[5:semi]
+	meta := strings.TrimPrefix(header, "data:")
+	if semi := strings.Index(meta, ";"); semi > 0 {
+		mime = meta[:semi]
+	} else if semi < 0 && meta != "" {
+		mime = meta
 	}
 	return mime, payload, true
 }

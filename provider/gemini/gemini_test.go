@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"iter"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -721,4 +722,326 @@ data: {"type":"interaction.status_update","status":"failed"}
 			t.Fatal("expected error on failed interaction")
 		}
 	})
+}
+
+type stubGeminiClient struct {
+	postFunc   func(ctx context.Context, url string, headers map[string]string, body io.Reader) (io.ReadCloser, error)
+	streamFunc func(ctx context.Context, url string, headers map[string]string, body io.Reader) iter.Seq2[provider.SSEEvent, error]
+}
+
+func (s *stubGeminiClient) Post(ctx context.Context, url string, headers map[string]string, body io.Reader) (io.ReadCloser, error) {
+	return s.postFunc(ctx, url, headers, body)
+}
+
+func (s *stubGeminiClient) Stream(ctx context.Context, url string, headers map[string]string, body io.Reader) iter.Seq2[provider.SSEEvent, error] {
+	return s.streamFunc(ctx, url, headers, body)
+}
+
+func TestGeminiHelpersAndHeaderCloning(t *testing.T) {
+	// Default BaseURL + cloned Headers + Bearer Authorization
+	hdrs := map[string]string{"X-Test": "orig"}
+	p := New(provider.Config{APIKey: "Bearer tok123", Headers: hdrs})
+	hdrs["X-Test"] = "mutated"
+	if p.cfg.BaseURL != DefaultBaseURL {
+		t.Fatalf("BaseURL = %q", p.cfg.BaseURL)
+	}
+	gotH := p.headers()
+	if gotH["Authorization"] != "Bearer tok123" || gotH["X-Test"] != "orig" {
+		t.Fatalf("unexpected headers: %+v", gotH)
+	}
+
+	// collectSystemInstruction with RoleSystem
+	sys := collectSystemInstruction(&react.Request{
+		System:   "top",
+		Messages: []react.Message{react.SystemText("mid"), react.UserText("hi")},
+	})
+	if sys != "top\n\nmid" {
+		t.Fatalf("collectSystemInstruction = %q", sys)
+	}
+
+	// resolveToolName fallbacks
+	namesByID := map[string]string{"c1": "lookup"}
+	if got := resolveToolName(react.Message{ToolCallID: "c1"}, namesByID); got != "lookup" {
+		t.Fatalf("resolveToolName via map = %q", got)
+	}
+	if got := resolveToolName(react.Message{ToolCallID: "c2"}, namesByID); got != "c2" {
+		t.Fatalf("resolveToolName fallback ID = %q", got)
+	}
+
+	// resolveToolCallSignature fallbacks
+	msg := react.Message{ReasoningSignature: "sig0"}
+	if got := resolveToolCallSignature(msg, react.ToolCall{}, 0); got != "sig0" {
+		t.Fatalf("resolveToolCallSignature idx 0 = %q", got)
+	}
+	if got := resolveToolCallSignature(msg, react.ToolCall{}, 1); got != "" {
+		t.Fatalf("resolveToolCallSignature idx 1 = %q", got)
+	}
+
+	// parseToolArgs empty/invalid
+	if got := parseToolArgs(nil); len(got.(map[string]any)) != 0 {
+		t.Fatalf("parseToolArgs(nil) = %+v", got)
+	}
+
+	// parseDataURI variants (including semicolon-less MIME fix)
+	if _, _, ok := parseDataURI("https://example.com/a.png"); ok {
+		t.Fatal("expected false for non-data URI")
+	}
+	if _, _, ok := parseDataURI("data:image/png;base64"); ok {
+		t.Fatal("expected false for missing comma")
+	}
+	if mime, data, ok := parseDataURI("data:image/png;base64,YWJj"); !ok || mime != "image/png" || data != "YWJj" {
+		t.Fatalf("data URI with ;base64 = (%q, %q, %v)", mime, data, ok)
+	}
+	if mime, data, ok := parseDataURI("data:image/webp,xyz"); !ok || mime != "image/webp" || data != "xyz" {
+		t.Fatalf("data URI without semicolon = (%q, %q, %v)", mime, data, ok)
+	}
+	if mime, data, ok := parseDataURI("data:,raw"); !ok || mime != "image/jpeg" || data != "raw" {
+		t.Fatalf("data URI empty mime fallback = (%q, %q, %v)", mime, data, ok)
+	}
+
+	// parseCleanedSchema & cleanGeminiSchema
+	if parseCleanedSchema(nil) != nil || parseCleanedSchema(json.RawMessage(`{bad`)) != nil || parseCleanedSchema(json.RawMessage(`{"$schema":"http://x"}`)) != nil {
+		t.Fatal("expected nil for empty/invalid/all-stripped schemas")
+	}
+	cleaned := parseCleanedSchema(json.RawMessage(`{
+		"$schema":"http://x",
+		"type":"object",
+		"additionalProperties":false,
+		"properties":{
+			"a":{"type":"object","additionalProperties":{}},
+			"b":{"type":"array","items":{"type":"object","additionalProperties":false}}
+		}
+	}`))
+	if _, hasAP := cleaned["additionalProperties"]; hasAP {
+		t.Fatalf("expected additionalProperties:false stripped: %+v", cleaned)
+	}
+	if _, hasAP := cleaned["properties"].(map[string]any)["a"].(map[string]any)["additionalProperties"]; hasAP {
+		t.Fatalf("expected empty additionalProperties stripped: %+v", cleaned)
+	}
+}
+
+func TestGeminiInteractionsGenerateBuildAndStreamEdgeCases(t *testing.T) {
+	// buildInteractionsRequestBody edge cases: default model, agent override, existing generation_config, all ToolChoice modes,
+	// extractLatestTurn, buildInteractionsContent (default MIME, data URI, URI with MIME), existing Extra tools ([]any & []map[string]any)
+	p := New(provider.Config{})
+	body, err := p.buildInteractionsRequestBody(&react.Request{
+		Extra: map[string]any{
+			"agent":             "deep-research",
+			"generation_config": map[string]any{"top_p": 0.9},
+			"tools":             []any{map[string]any{"type": "google_search"}},
+		},
+		ToolChoice: react.ToolChoiceAuto,
+		Messages: []react.Message{
+			{Role: react.RoleUser, Content: []react.Part{
+				react.ImageDataPart("", []byte("img")),
+				react.ImageURLPart("data:image/png;base64,YWJj"),
+				{Type: react.PartImage, ImageURL: "https://example.com/p.png", MIMEType: "image/png"},
+			}},
+		},
+	}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, hasModel := body["model"]; hasModel {
+		t.Fatal("expected model deleted when Extra.agent is set and req.Model is empty")
+	}
+	if body["generation_config"].(map[string]any)["top_p"] != 0.9 {
+		t.Fatalf("existing generation_config lost: %+v", body["generation_config"])
+	}
+
+	for _, choice := range []string{react.ToolChoiceNone, "my_tool"} {
+		b, err := p.buildInteractionsRequestBody(&react.Request{
+			Model:      "",
+			ToolChoice: choice,
+			Extra: map[string]any{
+				"previous_interaction_id": "prev_1",
+				"tools":                   []map[string]any{{"type": "code_execution"}},
+			},
+			Messages: []react.Message{
+				react.UserText("q"),
+				{Role: react.RoleAssistant, Content: []react.Part{react.TextPart("calling")}, ToolCalls: []react.ToolCall{{ID: "c1", Name: "my_tool"}}},
+				{Role: react.RoleTool, ToolCallID: "c1", IsError: true},
+			},
+		}, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if b["model"] != ModelGeminiFlashLatest {
+			t.Fatalf("default model = %v", b["model"])
+		}
+	}
+
+	// extractLatestTurn empty and trailing tool results
+	if got := extractLatestTurn(nil); got != nil {
+		t.Fatalf("extractLatestTurn(nil) = %v", got)
+	}
+	trailing := extractLatestTurn([]react.Message{
+		react.UserText("u"),
+		react.ToolResultMessage("1", "t", nil, false),
+		react.ToolResultMessage("2", "t", nil, false),
+	})
+	if len(trailing) != 2 {
+		t.Fatalf("expected 2 trailing tool messages, got %d", len(trailing))
+	}
+
+	// generateInteractions error & diverse response steps
+	pPostErr := New(provider.Config{
+		Client: &stubGeminiClient{
+			postFunc: func(context.Context, string, map[string]string, io.Reader) (io.ReadCloser, error) {
+				return nil, errors.New("post boom")
+			},
+		},
+	})
+	if _, err := pPostErr.Generate(context.Background(), &react.Request{Messages: []react.Message{react.UserText("hi")}}); err == nil {
+		t.Fatal("expected post error")
+	}
+
+	genCases := []struct {
+		name    string
+		payload string
+		wantErr string
+		wantSR  react.StopReason
+	}{
+		{"bad json", "{bad", "decode interaction response", ""},
+		{"wire.Error", `{"error":{"code":400,"message":"bad arg"}}`, "bad arg", ""},
+		{"wire.Errors", `{"errors":[{"code":"E1","message":"multi err"}]}`, "multi err", ""},
+		{
+			"rich steps incomplete",
+			`{"status":"incomplete","steps":[
+				{"type":"function_call","id":"f1","name":"fn"},
+				{"type":"model_output","content":[
+					{"type":"image","mime_type":"image/png","data":"YWJj"},
+					{"type":"image","uri":"https://example.com/a.png"},
+					{"type":"thought","text":"inner thought"}
+				]},
+				{"type":"custom_step","text":"fallback text"}
+			]}`,
+			"", react.StopToolCall,
+		},
+		{"status incomplete no tools", `{"status":"incomplete","steps":[{"type":"custom_step","text":"cut"}]}`, "", react.StopLength},
+		{"status cancelled", `{"status":"cancelled","steps":[]}`, "", react.StopContentFilter},
+	}
+	for _, tc := range genCases {
+		t.Run("Generate/"+tc.name, func(t *testing.T) {
+			pg := New(provider.Config{
+				Client: &stubGeminiClient{
+					postFunc: func(context.Context, string, map[string]string, io.Reader) (io.ReadCloser, error) {
+						return io.NopCloser(strings.NewReader(tc.payload)), nil
+					},
+				},
+			})
+			res, err := pg.Generate(context.Background(), &react.Request{Messages: []react.Message{react.UserText("hi")}})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("expected error %q, got %v", tc.wantErr, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.StopReason != tc.wantSR {
+				t.Fatalf("StopReason = %q, want %q", res.StopReason, tc.wantSR)
+			}
+		})
+	}
+
+	// streamInteractions edge cases
+	runStream := func(evts []provider.SSEEvent, streamErr error) (*react.Response, error) {
+		ps := New(provider.Config{
+			Client: &stubGeminiClient{
+				streamFunc: func(context.Context, string, map[string]string, io.Reader) iter.Seq2[provider.SSEEvent, error] {
+					return func(yield func(provider.SSEEvent, error) bool) {
+						for _, e := range evts {
+							if !yield(e, nil) {
+								return
+							}
+						}
+						if streamErr != nil {
+							yield(provider.SSEEvent{}, streamErr)
+						}
+					}
+				},
+			},
+		})
+		var acc react.Accumulator
+		for ev, err := range ps.Stream(context.Background(), &react.Request{Messages: []react.Message{react.UserText("hi")}}) {
+			if err != nil {
+				return nil, err
+			}
+			acc.Add(ev)
+		}
+		return acc.Response(), nil
+	}
+
+	if _, err := runStream(nil, errors.New("stream net boom")); err == nil || !strings.Contains(err.Error(), "stream net boom") {
+		t.Fatalf("expected stream net boom, got %v", err)
+	}
+	if _, err := runStream([]provider.SSEEvent{{Data: "[DONE]"}}, nil); err != nil {
+		t.Fatalf("[DONE] should exit cleanly, got %v", err)
+	}
+	if _, err := runStream([]provider.SSEEvent{{Data: "not-json"}}, nil); err == nil || !strings.Contains(err.Error(), "invalid json") {
+		t.Fatalf("expected invalid json error, got %v", err)
+	}
+	if _, err := runStream([]provider.SSEEvent{{Event: "interaction.failed", Data: `{"status":"failed"}`}}, nil); err == nil {
+		t.Fatal("expected interaction.failed error")
+	}
+	if _, err := runStream([]provider.SSEEvent{{Event: "interaction.completed", Data: `{"interaction":{"status":"failed"}}`}}, nil); err == nil {
+		t.Fatal("expected interaction.completed failed error")
+	}
+
+	// Status updates & event_type fallback & thought/signature/partial_arguments/metadata usage
+	richEvents := []provider.SSEEvent{
+		{Data: `:comment`},
+		{Data: `{"type":"step.start","step":{"type":"thought","text":"t1","signature":"s1"}}`},
+		{Data: `{"event_type":"step.delta","delta":{"type":"thought_signature","signature":"s2"},"metadata":{"total_usage":{"total_input_tokens":5,"total_output_tokens":3}}}`},
+		{Data: `{"type":"step.start","step":{"type":"function_call","id":"c1","name":"fn"}}`},
+		{Data: `{"type":"step.delta","delta":{"type":"arguments_delta","partial_arguments":"{\"a\":1}"}}`},
+		{Data: `{"type":"interaction.status_update","status":"completed","usage":{"total_input_tokens":6,"total_output_tokens":4}}`},
+	}
+	resp, err := runStream(richEvents, nil)
+	if err != nil || resp.StopReason != react.StopToolCall || resp.Reasoning != "t1" {
+		t.Fatalf("unexpected rich stream result: resp=%+v err=%v", resp, err)
+	}
+
+	// Additional status_update & interaction.completed stop reasons
+	for _, tc := range []struct {
+		ev   provider.SSEEvent
+		want react.StopReason
+	}{
+		{provider.SSEEvent{Event: "interaction.status_update", Data: `{"status":"requires_action"}`}, react.StopToolCall},
+		{provider.SSEEvent{Event: "interaction.status_update", Data: `{"status":"cancelled"}`}, react.StopContentFilter},
+		{provider.SSEEvent{Event: "interaction.requires_action", Data: `{}`}, react.StopToolCall},
+		{provider.SSEEvent{Event: "interaction.completed", Data: `{"interaction":{"status":"incomplete"},"usage":{"total_input_tokens":1,"total_output_tokens":1}}`}, react.StopLength},
+		{provider.SSEEvent{Event: "interaction.completed", Data: `{"interaction":{"status":"cancelled"}}`}, react.StopContentFilter},
+	} {
+		r, err := runStream([]provider.SSEEvent{tc.ev}, nil)
+		if err != nil || r.StopReason != tc.want {
+			t.Fatalf("event %s: got stop=%q err=%v, want %q", tc.ev.Event, r.StopReason, err, tc.want)
+		}
+	}
+
+	// Early consumer break across rich stream
+	psBreak := New(provider.Config{
+		Client: &stubGeminiClient{
+			streamFunc: func(context.Context, string, map[string]string, io.Reader) iter.Seq2[provider.SSEEvent, error] {
+				return func(yield func(provider.SSEEvent, error) bool) {
+					for _, e := range richEvents {
+						if !yield(e, nil) {
+							return
+						}
+					}
+				}
+			},
+		},
+	})
+	for stopAfter := 1; stopAfter <= 6; stopAfter++ {
+		n := 0
+		for range psBreak.Stream(context.Background(), &react.Request{Messages: []react.Message{react.UserText("hi")}}) {
+			n++
+			if n >= stopAfter {
+				break
+			}
+		}
+	}
 }

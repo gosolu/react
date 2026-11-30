@@ -3,6 +3,7 @@ package react
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 )
 
@@ -457,6 +458,129 @@ func TestURLDriveCleanPathAndNilApprover(t *testing.T) {
 		ok, err := a.Approve(ctx, ApprovalRequest{Call: ToolCall{Name: "tool"}})
 		if err != nil || ok {
 			t.Fatalf("got (%v, %v), want (false, nil)", ok, err)
+		}
+	})
+}
+
+func TestPermissionHelpersAndEdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("PolicyDecision String", func(t *testing.T) {
+		if PolicyAllow.String() != "allow" || PolicyDeny.String() != "deny" || PolicyAsk.String() != "ask" || PolicyDecision(99).String() != "unknown" {
+			t.Fatalf("unexpected PolicyDecision strings: %q %q %q %q", PolicyAllow, PolicyDeny, PolicyAsk, PolicyDecision(99))
+		}
+	})
+
+	t.Run("AllowAll, AlwaysApprove, AlwaysDeny", func(t *testing.T) {
+		spec := ToolSpec{Name: "rm", Annotations: ToolAnnotations{Destructive: true}}
+		if dec := AllowAllPermissionPolicy().Check(ctx, spec, ToolCall{Name: "rm"}); dec != PolicyAllow {
+			t.Fatalf("AllowAll = %v", dec)
+		}
+		if ok, err := AlwaysApprove().Approve(ctx, ApprovalRequest{}); err != nil || !ok {
+			t.Fatalf("AlwaysApprove = (%v, %v)", ok, err)
+		}
+		if ok, err := AlwaysDeny().Approve(ctx, ApprovalRequest{}); err != nil || ok {
+			t.Fatalf("AlwaysDeny = (%v, %v)", ok, err)
+		}
+	})
+
+	t.Run("PermissionRules active skill and custom fallback", func(t *testing.T) {
+		rc := &RunContext{}
+		AddSkillAllowedTools(rc, "custom_tool")
+		skillCtx := WithRunContext(ctx, rc)
+
+		rules := PermissionRules{
+			Fallback: PermissionPolicyFunc(func(context.Context, ToolSpec, ToolCall) PolicyDecision {
+				return PolicyDeny
+			}),
+		}
+		if dec := rules.Check(skillCtx, ToolSpec{Name: "custom_tool"}, ToolCall{Name: "custom_tool"}); dec != PolicyAllow {
+			t.Fatalf("expected active skill allow, got %v", dec)
+		}
+		if dec := rules.Check(ctx, ToolSpec{Name: "other"}, ToolCall{Name: "other"}); dec != PolicyDeny {
+			t.Fatalf("expected custom fallback deny, got %v", dec)
+		}
+	})
+
+	t.Run("matchRule, matchShellCommand, matchStructuredArgs edge cases", func(t *testing.T) {
+		// Empty parens matches any arguments
+		if !matchRule("tool()", ToolSpec{Name: "tool"}, ToolCall{Name: "tool"}) {
+			t.Fatal("expected tool() to match")
+		}
+		// Shell edge cases
+		if matchShellCommand("git:*", "   ") {
+			t.Fatal("expected whitespace shell command to fail")
+		}
+		if matchShellCommand(":*", "git status") {
+			t.Fatal("expected empty colon prefix to fail")
+		}
+		if matchShellCommand("git status", "git diff") {
+			t.Fatal("expected mismatched exact shell command to fail")
+		}
+
+		// Structured args: field wildcard, single-field fallback, multi-field string fallback
+		if !matchStructuredArgs("env:*", map[string]any{"env": "staging"}) {
+			t.Fatal("expected field:* wildcard to match")
+		}
+		if !matchStructuredArgs("prod*", map[string]any{"cluster": "prod-us"}) {
+			t.Fatal("expected single-field fallback match")
+		}
+		if !matchStructuredArgs("safe*", map[string]any{"a": "safe1", "b": "safe2"}) {
+			t.Fatal("expected multi-field all-strings match")
+		}
+		if matchStructuredArgs("safe*", map[string]any{"a": "safe1", "b": "unsafe"}) {
+			t.Fatal("expected multi-field mismatch to fail")
+		}
+		if matchStructuredArgs("safe*", map[string]any{"a": 1, "b": 2}) {
+			t.Fatal("expected multi-field with no string values to fail")
+		}
+
+		// isFieldSelector edge cases
+		if isFieldSelector("", "val") || isFieldSelector("1abc", "val") || isFieldSelector("a$b", "val") {
+			t.Fatal("expected invalid field selectors to return false")
+		}
+
+		// cleanPath & matchGlob edge cases
+		if got := cleanPath("plain_name"); got != "plain_name" {
+			t.Fatalf("cleanPath non-path = %q", got)
+		}
+		if !matchGlob("/a/b/../c", "/a/c") {
+			t.Fatal("expected cleaned path exact match")
+		}
+		if !matchGlob("/a/**", "/a/b/c") {
+			t.Fatal("expected /** recursive prefix match")
+		}
+		if !matchGlob("mcp__*", "mcp__github") {
+			t.Fatal("expected non-path glob match")
+		}
+	})
+
+	t.Run("SessionRememberApprover RememberForSession, Spec fallback, inner error", func(t *testing.T) {
+		innerErr := errors.New("prompt failed")
+		a := NewSessionRememberApprover(PermissionApproverFunc(func(context.Context, ApprovalRequest) (bool, error) {
+			return false, innerErr
+		}))
+
+		// Inner error propagated, falling back to Spec.Name when Call.Name is empty
+		if ok, err := a.Approve(ctx, ApprovalRequest{Spec: ToolSpec{Name: "deploy"}}); ok || !errors.Is(err, innerErr) {
+			t.Fatalf("expected innerErr, got (%v, %v)", ok, err)
+		}
+
+		// RememberForSession scoped to sessionID
+		a.RememberForSession("s1", "deploy")
+		s1Ctx := WithRunContext(ctx, &RunContext{SessionID: "s1"})
+		if ok, err := a.Approve(s1Ctx, ApprovalRequest{Spec: ToolSpec{Name: "deploy"}}); err != nil || !ok {
+			t.Fatalf("expected session s1 approval, got (%v, %v)", ok, err)
+		}
+		s2Ctx := WithRunContext(ctx, &RunContext{SessionID: "s2"})
+		if ok, err := a.Approve(s2Ctx, ApprovalRequest{Spec: ToolSpec{Name: "deploy"}}); ok || !errors.Is(err, innerErr) {
+			t.Fatalf("expected s2 not to inherit s1 approval, got (%v, %v)", ok, err)
+		}
+
+		// RememberForSession with empty sessionID remembers globally
+		a.RememberForSession("", "global_tool")
+		if ok, err := a.Approve(s2Ctx, ApprovalRequest{Call: ToolCall{Name: "global_tool"}}); err != nil || !ok {
+			t.Fatalf("expected global remember approval, got (%v, %v)", ok, err)
 		}
 	})
 }

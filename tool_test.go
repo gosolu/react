@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -359,4 +360,160 @@ func TestTimeoutAndTruncateMiddlewareEdgeCases(t *testing.T) {
 	if _, err := NewTool[struct{}, string]("nilfn", "d", nil).Call(context.Background(), nil); err == nil {
 		t.Fatal("expected error calling nil typed tool handler")
 	}
+}
+
+func TestToolHelpersRegistryMiddlewareExecutorAndSchemaEdgeCases(t *testing.T) {
+	t.Run("Tool options and toResult variants", func(t *testing.T) {
+		customSchema := json.RawMessage(`{"type":"object","properties":{"x":{"type":"string"}}}`)
+		tl := NewTool("opt_tool", "desc",
+			func(context.Context, struct{}) ([]Part, error) { return []Part{TextPart("part")}, nil },
+			WithToolAnnotations(ToolAnnotations{ReadOnly: true}),
+			Sequential(),
+			WithToolSchema(customSchema),
+		)
+		spec := tl.Spec()
+		if !spec.Annotations.ReadOnly || !spec.Annotations.Sequential || string(spec.InputSchema) != string(customSchema) {
+			t.Fatalf("unexpected spec: %+v", spec)
+		}
+		res, err := tl.Call(context.Background(), json.RawMessage(`{}`))
+		if err != nil || res.Text() != "part" {
+			t.Fatalf("[]Part result mismatch: %+v %v", res, err)
+		}
+
+		// *ToolResult (nil and non-nil), nil interface, unmarshalable output
+		var nilPtr *ToolResult
+		if r, err := toResult(nilPtr); err != nil || len(r.Content) != 0 {
+			t.Fatalf("nil *ToolResult: %+v %v", r, err)
+		}
+		tr := TextResult("ptr")
+		if r, err := toResult(&tr); err != nil || r.Text() != "ptr" {
+			t.Fatalf("*ToolResult: %+v %v", r, err)
+		}
+		if r, err := toResult(nil); err != nil || len(r.Content) != 0 {
+			t.Fatalf("nil: %+v %v", r, err)
+		}
+		if _, err := toResult(make(chan int)); err == nil {
+			t.Fatal("expected marshal error for chan int")
+		}
+	})
+
+	t.Run("ToolRegistry NewToolRegistry, Len, zero-value Register, duplicate panic", func(t *testing.T) {
+		t1 := NewTool("a", "a", func(context.Context, struct{}) (string, error) { return "", nil })
+		reg := NewToolRegistry(t1)
+		if reg.Len() != 1 {
+			t.Fatalf("Len() = %d", reg.Len())
+		}
+		var zero ToolRegistry
+		if err := zero.Register(t1); err != nil || zero.Len() != 1 {
+			t.Fatalf("zero Register failed: %v %d", err, zero.Len())
+		}
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected NewToolRegistry to panic on duplicate tool")
+			}
+		}()
+		NewToolRegistry(t1, t1)
+	})
+
+	t.Run("TimeoutMiddleware and TruncateMiddleware edge cases", func(t *testing.T) {
+		// TimeoutMiddleware(<=0) is a no-op
+		noop := TimeoutMiddleware(0)(func(context.Context, ToolCall) (ToolResult, error) {
+			return TextResult("ok"), nil
+		})
+		if r, err := noop(context.Background(), ToolCall{}); err != nil || r.Text() != "ok" {
+			t.Fatalf("noop timeout: %+v %v", r, err)
+		}
+
+		// TimeoutMiddleware propagates panic from inner goroutine
+		panicker := TimeoutMiddleware(time.Second)(func(context.Context, ToolCall) (ToolResult, error) {
+			panic("inner boom")
+		})
+		func() {
+			defer func() {
+				if r := recover(); r != "inner boom" {
+					t.Fatalf("expected re-panicked 'inner boom', got %v", r)
+				}
+			}()
+			_, _ = panicker(context.Background(), ToolCall{})
+		}()
+
+		// TruncateMiddleware empty content passthrough
+		empty := TruncateMiddleware(10)(func(context.Context, ToolCall) (ToolResult, error) {
+			return ToolResult{}, nil
+		})
+		if r, err := empty(context.Background(), ToolCall{}); err != nil || len(r.Content) != 0 {
+			t.Fatalf("empty truncate: %+v %v", r, err)
+		}
+	})
+
+	t.Run("ToolExecutor canceled context before parallel and sequential calls with onDone", func(t *testing.T) {
+		cctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var doneCount int
+		ex := ToolExecutor{MaxParallel: 2}
+		results := ex.Run(
+			cctx,
+			[]ToolCall{{ID: "1", Name: "p"}, {ID: "2", Name: "seq"}},
+			func(name string) bool { return name == "seq" },
+			func(context.Context, ToolCall) (ToolResult, error) { return TextResult("ok"), nil },
+			func(int, *ToolCallResult) { doneCount++ },
+		)
+		if doneCount != 2 || !results[0].Result.IsError || !results[1].Result.IsError {
+			t.Fatalf("unexpected canceled executor results: done=%d results=%+v", doneCount, results)
+		}
+
+		// Canceled while waiting for previous parallel call before sequential call
+		cctx2, cancel2 := context.WithCancel(context.Background())
+		results2 := ex.Run(
+			cctx2,
+			[]ToolCall{{ID: "1", Name: "p"}, {ID: "2", Name: "seq"}},
+			func(name string) bool { return name == "seq" },
+			func(_ context.Context, c ToolCall) (ToolResult, error) {
+				cancel2()
+				return TextResult("ok"), nil
+			},
+			nil,
+		)
+		if !results2[1].Result.IsError {
+			t.Fatalf("expected sequential call canceled after parallel canceled ctx: %+v", results2)
+		}
+	})
+
+	t.Run("Schema edge cases: nil, time.Time, json.RawMessage, []byte, unexported, required:true, float/bool enums", func(t *testing.T) {
+		if got := string(Schema(nil)); got != "{}" {
+			t.Fatalf("Schema(nil) = %q", got)
+		}
+		if got := string(Schema(reflect.TypeFor[json.RawMessage]())); !strings.Contains(got, `"type":"object"`) {
+			t.Fatalf("Schema(RawMessage) = %q", got)
+		}
+		type extraSchema struct {
+			hidden string          // unexported
+			When   time.Time       `json:"when"`
+			Raw    json.RawMessage `json:"raw"`
+			Blob   []byte          `json:"blob"`
+			Rate   float64         `json:"rate,omitempty" enum:"0.5,1.5" required:"true"`
+			Flag   bool            `json:"flag" enum:"true,false"`
+		}
+		_ = extraSchema{hidden: "x"}
+		var s map[string]any
+		if err := json.Unmarshal(SchemaFor[extraSchema](), &s); err != nil {
+			t.Fatal(err)
+		}
+		props := s["properties"].(map[string]any)
+		if _, hasHidden := props["hidden"]; hasHidden {
+			t.Fatal("unexported field should not be in schema")
+		}
+		if props["when"].(map[string]any)["format"] != "date-time" {
+			t.Fatalf("when schema = %+v", props["when"])
+		}
+		if props["blob"].(map[string]any)["contentEncoding"] != "base64" {
+			t.Fatalf("blob schema = %+v", props["blob"])
+		}
+		if rateEnum := props["rate"].(map[string]any)["enum"].([]any); len(rateEnum) != 2 || rateEnum[0] != 0.5 {
+			t.Fatalf("rate enum = %+v", rateEnum)
+		}
+		if flagEnum := props["flag"].(map[string]any)["enum"].([]any); len(flagEnum) != 2 || flagEnum[0] != true {
+			t.Fatalf("flag enum = %+v", flagEnum)
+		}
+	})
 }

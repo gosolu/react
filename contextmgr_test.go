@@ -3,9 +3,11 @@ package react
 import (
 	"context"
 	"errors"
+	"fmt"
 	"iter"
 	"strings"
 	"testing"
+	"time"
 )
 
 func long(s string) string { return strings.Repeat(s, 400) } // ~100 tokens
@@ -113,4 +115,91 @@ func TestContextSummarizerNilProviderAndZeroAvail(t *testing.T) {
 		t.Fatalf("expected 0 provider calls when avail <= 0, got %d", p.calls)
 	}
 	validate(t, out)
+}
+
+func TestContextWindowAndSummarizerEdgeCases(t *testing.T) {
+	// EstimateTokens with image & reasoning
+	imgMsg := Message{
+		Role:      RoleUser,
+		Content:   []Part{TextPart("abcd"), ImageURLPart("https://example.com/a.png")},
+		Reasoning: "12345678",
+	}
+	if tok := EstimateTokens(imgMsg); tok < 1000 {
+		t.Fatalf("expected image token estimate >= 1000, got %d", tok)
+	}
+
+	// Custom Estimator and lastUserUnit when no user message exists
+	customCW := ContextWindow{Estimator: func(Message) int { return 10 }}
+	onlyAssistant := []Message{AssistantText("a"), AssistantText("b")}
+	out, err := customCW.Fit(context.Background(), "", onlyAssistant, 15)
+	if err != nil || len(out) != 1 {
+		t.Fatalf("expected custom window fallback to last msg, got len=%d err=%v", len(out), err)
+	}
+
+	// ContextSummarizer: budget <= 0, fits within budget, cutMsg == 0, RecentRatio keeping earlier user unit
+	p := &stubProvider{
+		fn: func(_ context.Context, req *Request) (*Response, error) {
+			return &Response{
+				Message: AssistantText("sum:" + req.Messages[0].Text()[:min(8, len(req.Messages[0].Text()))]),
+				Usage:   Usage{InputTokens: 5, OutputTokens: 5},
+			}, nil
+		},
+	}
+	s := &ContextSummarizer{Provider: p, RecentRatio: 0.7}
+	msgs := history()
+	if got, err := s.Fit(context.Background(), "", msgs, 0); err != nil || len(got) != len(msgs) {
+		t.Fatalf("budget=0: got len=%d err=%v", len(got), err)
+	}
+	if got, err := s.Fit(context.Background(), "", msgs, 100000); err != nil || len(got) != len(msgs) {
+		t.Fatalf("fits budget: got len=%d err=%v", len(got), err)
+	}
+	// Single user message exceeding budget => cutMsg == 0 fallback to window
+	single := []Message{UserText(long("z"))}
+	if got, err := s.Fit(context.Background(), "", single, 20); err != nil || len(got) != 1 {
+		t.Fatalf("cutMsg==0: got len=%d err=%v", len(got), err)
+	}
+	// RecentRatio keeps earlier user unit when suffix fits within ratio*avail
+	if got, err := s.Fit(context.Background(), "", msgs, 650); err != nil || len(got) == 0 {
+		t.Fatalf("RecentRatio fit failed: len=%d err=%v", len(got), err)
+	}
+
+	// Budget checks inside summarize: MaxRequestTokens, MaxModelCalls, MaxTotalTokens
+	_, rbReq, _ := newRunBudget(context.Background(), BudgetLimits{MaxRequestTokens: 1}, time.Now())
+	if _, err := s.summarize(withRunBudget(context.Background(), rbReq), msgs[:2]); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected MaxRequestTokens budget error, got %v", err)
+	}
+	_, rbCalls, _ := newRunBudget(context.Background(), BudgetLimits{MaxModelCalls: 1}, time.Now())
+	rbCalls.reserveModelCall()
+	if _, err := s.summarize(withRunBudget(context.Background(), rbCalls), msgs[:2]); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected MaxModelCalls budget error, got %v", err)
+	}
+	_, rbTok, _ := newRunBudget(context.Background(), BudgetLimits{MaxTotalTokens: 1}, time.Now())
+	if _, err := s.summarize(withRunBudget(context.Background(), rbTok), msgs[:2]); !errors.Is(err, ErrBudgetExceeded) {
+		t.Fatalf("expected MaxTotalTokens budget error, got %v", err)
+	}
+
+	// Provider error inside summarize
+	errSum := &ContextSummarizer{Provider: newStubProvider(stubStep{err: errors.New("llm down")})}
+	if _, err := errSum.Fit(context.Background(), "", msgs, 500); err == nil || !strings.Contains(err.Error(), "llm down") {
+		t.Fatalf("expected provider error, got %v", err)
+	}
+
+	// Cache eviction past 64 distinct keys
+	cacheSum := &ContextSummarizer{Provider: p}
+	for i := range 66 {
+		if _, err := cacheSum.summarize(context.Background(), []Message{UserText(fmt.Sprintf("unique-%d", i))}); err != nil {
+			t.Fatalf("summarize %d failed: %v", i, err)
+		}
+	}
+	if len(cacheSum.cache) != 64 {
+		t.Fatalf("expected cache capped at 64, got %d", len(cacheSum.cache))
+	}
+
+	// Render with error tool result and truncation
+	rendered := Render([]Message{
+		ToolResultMessage("1", "bash", []Part{TextPart("1234567890")}, true),
+	}, 5)
+	if !strings.Contains(rendered, "[tool bash error]") || !strings.Contains(rendered, "...[truncated]") {
+		t.Fatalf("unexpected Render output: %q", rendered)
+	}
 }

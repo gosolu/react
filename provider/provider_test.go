@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -155,4 +156,155 @@ func TestNewOpenAICompatDefaultsToChatCompletions(t *testing.T) {
 	if resp2.Message.Text() != "resp" || paths[1] != "/responses" {
 		t.Fatalf("unexpected responses call: text=%q paths=%v", resp2.Message.Text(), paths)
 	}
+}
+
+type errReader struct{ err error }
+
+func (e errReader) Read([]byte) (int, error) { return 0, e.err }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestProviderClientAndHelpersEdgeCases(t *testing.T) {
+	t.Run("APIError without provider", func(t *testing.T) {
+		e := &APIError{StatusCode: 400, Body: "bad req"}
+		if got := e.Error(); got != "HTTP 400: bad req" {
+			t.Fatalf("APIError.Error() = %q", got)
+		}
+	})
+
+	t.Run("parseRetryAfter variants", func(t *testing.T) {
+		now := time.Now()
+		if d := parseRetryAfter("", now); d != 0 {
+			t.Fatalf("empty = %v", d)
+		}
+		if d := parseRetryAfter("3", now); d != 3*time.Second {
+			t.Fatalf("seconds = %v", d)
+		}
+		if d := parseRetryAfter("invalid", now); d != 0 {
+			t.Fatalf("invalid = %v", d)
+		}
+	})
+
+	t.Run("defaultClient Post error paths and retries", func(t *testing.T) {
+		c := NewClient(ClientConfig{MaxRetries: -1})
+		if _, err := c.Post(context.Background(), "http://localhost", nil, errReader{err: errors.New("read fail")}); err == nil || !strings.Contains(err.Error(), "read request body") {
+			t.Fatalf("expected read body error, got %v", err)
+		}
+		if _, err := c.Post(context.Background(), "://bad-url", nil, strings.NewReader("{}")); err == nil {
+			t.Fatal("expected invalid URL error")
+		}
+
+		// Transport failure retries once then succeeds
+		var attempts atomic.Int32
+		retryClient := NewClient(ClientConfig{
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if attempts.Add(1) == 1 {
+						return nil, errors.New("transient net err")
+					}
+					return &http.Response{
+						StatusCode: 200,
+						Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+						Header:     make(http.Header),
+					}, nil
+				}),
+			},
+			MaxRetries: 2,
+			BaseDelay:  time.Millisecond,
+			MaxDelay:   5 * time.Millisecond,
+		})
+		rc, err := retryClient.Post(context.Background(), "http://example.test", nil, strings.NewReader(`{}`))
+		if err != nil {
+			t.Fatalf("expected retry success, got %v", err)
+		}
+		_ = rc.Close()
+
+		// Transport failure with canceled context returns ctx.Err() immediately
+		cctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		cancelClient := NewClient(ClientConfig{
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return nil, errors.New("canceled net err")
+				}),
+			},
+			MaxRetries: 2,
+			BaseDelay:  time.Millisecond,
+		})
+		if _, err := cancelClient.Post(cctx, "http://example.test", nil, strings.NewReader(`{}`)); !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+
+		// Context canceled during retry backoff wait
+		waitCtx, waitCancel := context.WithTimeout(context.Background(), 15*time.Millisecond)
+		defer waitCancel()
+		slowRetry := NewClient(ClientConfig{
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					return nil, errors.New("net down")
+				}),
+			},
+			MaxRetries: 2,
+			BaseDelay:  2 * time.Second,
+			MaxDelay:   5 * time.Second,
+		})
+		if _, err := slowRetry.Post(waitCtx, "http://example.test", nil, strings.NewReader(`{}`)); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded during backoff, got %v", err)
+		}
+
+		// Stream returns Post error
+		var streamErr error
+		for _, err := range c.Stream(context.Background(), "://bad-url", nil, strings.NewReader(`{}`)) {
+			streamErr = err
+		}
+		if streamErr == nil {
+			t.Fatal("expected Stream to yield Post error")
+		}
+	})
+
+	t.Run("PostJSON and StreamJSON marshal error and APIError provider stamping", func(t *testing.T) {
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "nope", http.StatusBadRequest)
+		}))
+		defer ts.Close()
+
+		cfg := Config{Client: NewClient(ClientConfig{HTTPClient: ts.Client(), MaxRetries: -1})}
+		if _, err := cfg.PostJSON(context.Background(), "demo", ts.URL, nil, map[string]any{"bad": make(chan int)}); err == nil || !strings.Contains(err.Error(), "marshal request") {
+			t.Fatalf("expected marshal error, got %v", err)
+		}
+
+		var gotMarshalErr error
+		for _, err := range cfg.StreamJSON(context.Background(), "demo", ts.URL, nil, map[string]any{"bad": make(chan int)}) {
+			gotMarshalErr = err
+		}
+		if gotMarshalErr == nil || !strings.Contains(gotMarshalErr.Error(), "marshal request") {
+			t.Fatalf("expected StreamJSON marshal error, got %v", gotMarshalErr)
+		}
+
+		var gotAPIErr error
+		for _, err := range cfg.StreamJSON(context.Background(), "demo", ts.URL, nil, map[string]any{"ok": true}) {
+			gotAPIErr = err
+		}
+		var apiErr *APIError
+		if !errors.As(gotAPIErr, &apiErr) || apiErr.Provider != "demo" {
+			t.Fatalf("expected APIError stamped with provider 'demo', got %v", gotAPIErr)
+		}
+	})
+
+	t.Run("ResolveOpenAIEndpoint and ResolveImageURL edge cases", func(t *testing.T) {
+		if got := ResolveOpenAIEndpoint("https://api.example.com/v1/responses", APITypeResponses); got != "https://api.example.com/v1/responses" {
+			t.Fatalf("responses idempotent = %q", got)
+		}
+		if got := ResolveOpenAIEndpoint("https://api.example.com/v1/chat/completions", APITypeChatCompletions); got != "https://api.example.com/v1/chat/completions" {
+			t.Fatalf("chat idempotent = %q", got)
+		}
+		if got := ResolveImageURL(react.Part{Type: react.PartImage}); got != "" {
+			t.Fatalf("empty image = %q", got)
+		}
+		if got := ResolveImageURL(react.ImageDataPart("", []byte("abc"))); !strings.HasPrefix(got, "data:image/jpeg;base64,") {
+			t.Fatalf("default mime image = %q", got)
+		}
+	})
 }

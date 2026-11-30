@@ -3,6 +3,8 @@ package react
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -153,4 +155,88 @@ func runStoreTest(t *testing.T, newStore func() Store) {
 			t.Fatalf("got %d messages", len(got))
 		}
 	})
+}
+
+func TestMemoryAndFileStoreEdgeCases(t *testing.T) {
+	ctx := context.Background()
+
+	// InMemory.Sessions
+	mem := NewInMemory()
+	_ = mem.Append(ctx, "s1", UserText("hi"))
+	_ = mem.Append(ctx, "s2", UserText("yo"))
+	if ss := mem.Sessions(); len(ss) != 2 || !slices.Contains(ss, "s1") || !slices.Contains(ss, "s2") {
+		t.Fatalf("InMemory.Sessions() = %v", ss)
+	}
+
+	// NewFileStore failure when path is an existing regular file
+	tmpFile := filepath.Join(t.TempDir(), "notadir")
+	if err := os.WriteFile(tmpFile, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewFileStore(filepath.Join(tmpFile, "sub")); err == nil {
+		t.Fatal("expected NewFileStore to fail under regular file")
+	}
+
+	dir := t.TempDir()
+	fs, err := NewFileStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty session ID errors on Load, Replace, Delete
+	if _, err := fs.Load(ctx, ""); err == nil {
+		t.Fatal("expected Load error on empty session ID")
+	}
+	if err := fs.Replace(ctx, "", nil); err == nil {
+		t.Fatal("expected Replace error on empty session ID")
+	}
+	if err := fs.Delete(ctx, ""); err == nil {
+		t.Fatal("expected Delete error on empty session ID")
+	}
+
+	// Corrupt JSON file triggers parse errors on Load and Append
+	badPath := fs.filePath("corrupt")
+	if err := os.WriteFile(badPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Load(ctx, "corrupt"); err == nil {
+		t.Fatal("expected parse error on Load of corrupt JSON")
+	}
+	if err := fs.Append(ctx, "corrupt", UserText("x")); err == nil {
+		t.Fatal("expected parse error on Append to corrupt JSON")
+	}
+
+	// Directory at target filePath triggers read error on Load and Append, delete error on Delete
+	dirID := "dircollision"
+	dirCollisionPath := fs.filePath(dirID)
+	if err := os.MkdirAll(filepath.Join(dirCollisionPath, "nested"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Load(ctx, dirID); err == nil {
+		t.Fatal("expected read error on directory at session path")
+	}
+	if err := fs.Append(ctx, dirID, UserText("x")); err == nil {
+		t.Fatal("expected read error on Append to directory path")
+	}
+	if err := fs.Delete(ctx, dirID); err == nil {
+		t.Fatal("expected delete error on non-empty directory")
+	}
+
+	// Sessions() ignores directories, .tmp files, non-json files, and unreadable/corrupt hashed files
+	_ = os.WriteFile(filepath.Join(dir, "ignore.txt"), []byte("x"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "foo.tmp.1234.json"), []byte("{}"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir, hashedSessionPrefix+"bad.json"), []byte("{invalid"), 0o600)
+	_ = fs.Append(ctx, "valid-s", UserText("ok"))
+	if ss := fs.Sessions(); !slices.Contains(ss, "valid-s") {
+		t.Fatalf("expected valid-s in Sessions(), got %v", ss)
+	}
+
+	// Sessions() on removed directory returns nil
+	missingFS := &FileStore{dir: filepath.Join(t.TempDir(), "gone")}
+	if ss := missingFS.Sessions(); ss != nil {
+		t.Fatalf("expected nil Sessions on missing dir, got %v", ss)
+	}
+	if err := missingFS.Replace(ctx, "x", []Message{UserText("a")}); err == nil {
+		t.Fatal("expected atomicWrite error on missing dir")
+	}
 }

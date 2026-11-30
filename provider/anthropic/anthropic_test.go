@@ -671,3 +671,169 @@ data: {"type":"message_stop"}
 		t.Fatalf("text = %q, want Hi", acc.Response().Message.Text())
 	}
 }
+
+func TestAnthropicEdgeCasesAndHeaderCloning(t *testing.T) {
+	// Constructor clones cfg.Headers so post-construction mutation does not affect requests
+	hdrs := map[string]string{"X-Custom": "v1"}
+	pClone := New(provider.Config{APIKey: "k", Headers: hdrs})
+	hdrs["X-Custom"] = "mutated"
+	if got := pClone.headers()["X-Custom"]; got != "v1" {
+		t.Fatalf("expected cloned header 'v1', got %q", got)
+	}
+
+	// Generate HTTP error & decode error & empty tool_use input default
+	pErr := New(provider.Config{
+		Client: &stubClient{
+			postFunc: func(context.Context, string, map[string]string, io.Reader) (io.ReadCloser, error) {
+				return nil, errors.New("post fail")
+			},
+		},
+	})
+	if _, err := pErr.Generate(context.Background(), &react.Request{Model: "claude"}); err == nil || !strings.Contains(err.Error(), "post fail") {
+		t.Fatalf("expected post fail, got %v", err)
+	}
+
+	pBadJSON := New(provider.Config{
+		Client: &stubClient{
+			postFunc: func(context.Context, string, map[string]string, io.Reader) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader("{bad")), nil
+			},
+		},
+	})
+	if _, err := pBadJSON.Generate(context.Background(), &react.Request{Model: "claude"}); err == nil || !strings.Contains(err.Error(), "decode response") {
+		t.Fatalf("expected decode error, got %v", err)
+	}
+
+	pEmptyToolInput := New(provider.Config{
+		Client: &stubClient{
+			postFunc: func(context.Context, string, map[string]string, io.Reader) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader(`{"content":[{"type":"tool_use","id":"t1","name":"ping"}],"stop_reason":"tool_use"}`)), nil
+			},
+		},
+	})
+	resp, err := pEmptyToolInput.Generate(context.Background(), &react.Request{Model: "claude"})
+	if err != nil || len(resp.Message.ToolCalls) != 1 || string(resp.Message.ToolCalls[0].Arguments) != "{}" {
+		t.Fatalf("expected default '{}' tool input, got resp=%+v err=%v", resp, err)
+	}
+
+	// Stream upstream error, thinking/signature deltas, full message_delta usage, message_stop without stop_reason, early consumer break
+	pStreamErr := New(provider.Config{
+		Client: &stubClient{
+			streamFunc: func(context.Context, string, map[string]string, io.Reader) iter.Seq2[provider.SSEEvent, error] {
+				return func(yield func(provider.SSEEvent, error) bool) {
+					yield(provider.SSEEvent{}, errors.New("stream net fail"))
+				}
+			},
+		},
+	})
+	var gotSErr error
+	for _, err := range pStreamErr.Stream(context.Background(), &react.Request{Model: "claude"}) {
+		gotSErr = err
+	}
+	if gotSErr == nil || !strings.Contains(gotSErr.Error(), "stream net fail") {
+		t.Fatalf("expected stream net fail, got %v", gotSErr)
+	}
+
+	events := []provider.SSEEvent{
+		{Event: "message_start", Data: `{"message":{"usage":{"input_tokens":10,"output_tokens":1,"cache_read_input_tokens":2,"cache_creation_input_tokens":3}}}`},
+		{Event: "content_block_start", Data: `{"index":0,"content_block":{"type":"redacted_thinking","data":"enc1"}}`},
+		{Event: "content_block_delta", Data: `{"index":1,"delta":{"type":"thinking_delta","thinking":"deep thought"}}`},
+		{Event: "content_block_delta", Data: `{"index":1,"delta":{"type":"signature_delta","signature":"sig_abc"}}`},
+		{Event: "content_block_delta", Data: `{"index":2,"delta":{"type":"text_delta","text":"hi"}}`},
+		{Event: "content_block_start", Data: `{"index":3,"content_block":{"type":"tool_use","id":"tu1","name":"fn"}}`},
+		{Event: "content_block_delta", Data: `{"index":3,"delta":{"type":"input_json_delta","partial_json":"{}"}}`},
+		{Event: "message_delta", Data: `{"delta":{"stop_reason":"max_tokens"},"usage":{"input_tokens":11,"output_tokens":20,"cache_read_input_tokens":4,"cache_creation_input_tokens":5}}`},
+		{Event: "message_stop", Data: `{}`},
+	}
+	pRich := New(provider.Config{
+		Client: &stubClient{
+			streamFunc: func(context.Context, string, map[string]string, io.Reader) iter.Seq2[provider.SSEEvent, error] {
+				return func(yield func(provider.SSEEvent, error) bool) {
+					for _, e := range events {
+						if !yield(e, nil) {
+							return
+						}
+					}
+				}
+			},
+		},
+	})
+	var acc react.Accumulator
+	for ev, err := range pRich.Stream(context.Background(), &react.Request{Model: "claude"}) {
+		if err != nil {
+			t.Fatalf("unexpected stream error: %v", err)
+		}
+		acc.Add(ev)
+	}
+	out := acc.Response()
+	if out.Reasoning != "deep thought" || out.Message.ReasoningSignature != "sig_abc" || out.StopReason != react.StopLength {
+		t.Fatalf("unexpected streamed response: %+v", out)
+	}
+	for stopAfter := 1; stopAfter <= 9; stopAfter++ {
+		n := 0
+		for range pRich.Stream(context.Background(), &react.Request{Model: "claude"}) {
+			n++
+			if n >= stopAfter {
+				break
+			}
+		}
+	}
+
+	// message_stop without prior stop_reason in message_delta emits StopEnd
+	pStopOnly := New(provider.Config{
+		Client: &stubClient{
+			streamFunc: func(context.Context, string, map[string]string, io.Reader) iter.Seq2[provider.SSEEvent, error] {
+				return func(yield func(provider.SSEEvent, error) bool) {
+					yield(provider.SSEEvent{Event: "message_stop", Data: `{}`}, nil)
+				}
+			},
+		},
+	})
+	var stopEv react.StreamEvent
+	for ev, err := range pStopOnly.Stream(context.Background(), &react.Request{Model: "claude"}) {
+		if err != nil {
+			t.Fatal(err)
+		}
+		stopEv = ev
+	}
+	if stopEv.Type != react.StreamDone || stopEv.StopReason != react.StopEnd {
+		t.Fatalf("expected StopEnd on message_stop, got %+v", stopEv)
+	}
+
+	// buildRequestBody options: MaxTokens, Temperature, System + RoleSystem, invalid tool args, ToolChoice variants, OutputConfig, default image mime, mapStopReason
+	temp := 0.5
+	req := &react.Request{
+		Model:       "claude",
+		System:      "top sys",
+		MaxTokens:   512,
+		Temperature: &temp,
+		Messages: []react.Message{
+			react.SystemText("inline sys"),
+			{Role: react.RoleUser, Content: []react.Part{react.ImageDataPart("", []byte("img"))}},
+			{Role: react.RoleAssistant, ToolCalls: []react.ToolCall{{ID: "1", Name: "fn", Arguments: json.RawMessage(`{invalid`)}}},
+		},
+		Tools:      []react.ToolSpec{{Name: "fn", Description: "d", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+		ToolChoice: react.ToolChoiceAuto,
+	}
+	bAuto := pClone.buildRequestBody(req, false)
+	if bAuto["max_tokens"] != 512 || bAuto["temperature"] != 0.5 || bAuto["system"] != "top sys\n\ninline sys" {
+		t.Fatalf("unexpected buildRequestBody: %+v", bAuto)
+	}
+	for _, choice := range []string{react.ToolChoiceRequired, "fn", ""} {
+		req.ToolChoice = choice
+		_ = pClone.buildRequestBody(req, false)
+	}
+
+	if oc := buildAnthropicOutputConfig(&react.ResponseFormat{Schema: json.RawMessage(`{"type":"object"}`)}); oc == nil {
+		t.Fatal("expected inferred json_schema output_config")
+	}
+	if oc := buildAnthropicOutputConfig(&react.ResponseFormat{Type: "json_object"}); oc == nil {
+		t.Fatal("expected json_object output_config")
+	}
+	if oc := buildAnthropicOutputConfig(&react.ResponseFormat{Type: "unknown"}); oc != nil {
+		t.Fatalf("expected nil output_config for unknown type, got %+v", oc)
+	}
+	if mapStopReason("max_tokens") != react.StopLength || mapStopReason("something_else") != react.StopOther {
+		t.Fatal("unexpected mapStopReason")
+	}
+}

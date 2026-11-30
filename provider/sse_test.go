@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"errors"
 	"strings"
 	"testing"
 )
@@ -29,5 +30,29 @@ func TestCheckSSEErrorErrorsArray(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "quota exceeded") || !strings.Contains(err.Error(), "RESOURCE_EXHAUSTED") {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestReadSSEAndCheckSSEErrorEdgeCases(t *testing.T) {
+	// Scanner read error
+	var gotErr error
+	for _, err := range ReadSSE(errReader{err: errors.New("stream broken")}) {
+		gotErr = err
+	}
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "stream broken") {
+		t.Fatalf("expected scanner error, got %v", gotErr)
+	}
+
+	// CheckSSEError: errors[] without code
+	if err := CheckSSEError(SSEEvent{Data: `{"errors":[{"message":"plain array err"}]}`}, "p"); err == nil || !strings.Contains(err.Error(), "plain array err") {
+		t.Fatalf("unexpected errors[] error: %v", err)
+	}
+	// CheckSSEError: response.error.message
+	if err := CheckSSEError(SSEEvent{Data: `{"response":{"error":{"message":"nested resp err"}}}`}, "p"); err == nil || !strings.Contains(err.Error(), "nested resp err") {
+		t.Fatalf("unexpected response.error: %v", err)
+	}
+	// CheckSSEError: type == "error" without error object
+	if err := CheckSSEError(SSEEvent{Event: "error", Data: `{"type":"error","detail":"oops"}`}, "p"); err == nil || !strings.Contains(err.Error(), "oops") {
+		t.Fatalf("unexpected type=error: %v", err)
 	}
 }

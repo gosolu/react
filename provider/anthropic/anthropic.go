@@ -32,6 +32,7 @@ func New(cfg provider.Config) *Provider {
 		cfg.BaseURL = DefaultBaseURL
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
+	cfg.Headers = maps.Clone(cfg.Headers)
 	return &Provider{cfg: cfg}
 }
 

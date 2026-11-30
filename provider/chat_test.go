@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"iter"
 	"slices"
 	"strings"
 	"testing"
@@ -265,5 +266,148 @@ data: {"choices":[{"delta":{},"finish_reason":"error"}]}
 	}
 	if errFound == nil || !strings.Contains(errFound.Error(), "upstream finished with error") {
 		t.Fatalf("expected upstream finished with error, got %v", errFound)
+	}
+}
+
+func TestChatRequestSchemaParseAndStreamEdgeCases(t *testing.T) {
+	temp := 0.3
+	req := &react.Request{
+		Model:       "gpt-4o",
+		System:      "sys top",
+		MaxTokens:   128,
+		Temperature: &temp,
+		Messages: []react.Message{
+			react.SystemText("sys inline"),
+			react.UserText("hi"),
+		},
+		Tools: []react.ToolSpec{
+			{Name: "calc", Description: "calc", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		},
+		ToolChoice: react.ToolChoiceRequired,
+	}
+	body := BuildChatCompletionsRequestBody(req, false)
+	if body["max_tokens"] != 128 || body["temperature"] != 0.3 || body["tool_choice"] != react.ToolChoiceRequired {
+		t.Fatalf("unexpected chat request fields: %+v", body)
+	}
+	req.ToolChoice = "calc"
+	bodyNamed := BuildChatCompletionsRequestBody(req, false)
+	tcMap := bodyNamed["tool_choice"].(map[string]any)
+	if tcMap["type"] != "function" {
+		t.Fatalf("expected named function tool_choice, got %+v", tcMap)
+	}
+
+	// buildChatResponseFormat variants
+	strict := true
+	rf1 := buildChatResponseFormat(&react.ResponseFormat{
+		Schema:      json.RawMessage(`{"type":"object","properties":{"a":{"type":"string"}}}`),
+		Description: "desc",
+		Strict:      &strict,
+	})
+	js1 := rf1["json_schema"].(map[string]any)
+	if js1["name"] != "response" || js1["description"] != "desc" {
+		t.Fatalf("unexpected inferred json_schema: %+v", rf1)
+	}
+	rfBad := buildChatResponseFormat(&react.ResponseFormat{Type: "json_schema", Schema: json.RawMessage(`{bad`)})
+	if rfBad["type"] != "json_schema" {
+		t.Fatalf("unexpected invalid schema fallback: %+v", rfBad)
+	}
+	rfEmpty := buildChatResponseFormat(&react.ResponseFormat{})
+	if rfEmpty["type"] != "json_object" {
+		t.Fatalf("expected default json_object, got %+v", rfEmpty)
+	}
+
+	// NormalizeStrictSchema, isObjectSchema, makeNullableSchema edge cases
+	NormalizeStrictSchema(nil, true)
+	schema := map[string]any{
+		"type":     []any{"object", "null"},
+		"required": []string{"req1"},
+		"properties": map[string]any{
+			"req1":      map[string]any{"type": "string"},
+			"notAMap":   "ignored",
+			"refField":  map[string]any{"$ref": "#/$defs/Item"},
+			"anyNoNull": map[string]any{"anyOf": []any{map[string]any{"type": "string"}}},
+			"anyNull":   map[string]any{"anyOf": []any{map[string]any{"type": "string"}, map[string]any{"type": "null"}}},
+			"arrNoNull": map[string]any{"type": []any{"string"}},
+			"arrNull":   map[string]any{"type": []any{"string", "null"}},
+			"listField": map[string]any{"type": "array", "items": map[string]any{"type": "object", "properties": map[string]any{"x": map[string]any{"type": "integer"}}}},
+		},
+		"anyOf": []any{map[string]any{"type": "object", "properties": map[string]any{"y": map[string]any{"type": "boolean"}}}},
+		"$defs": map[string]any{
+			"Item": map[string]any{"type": "object", "properties": map[string]any{"id": map[string]any{"type": "string"}}},
+		},
+	}
+	NormalizeStrictSchema(schema, true)
+	if schema["additionalProperties"] != false {
+		t.Fatalf("expected additionalProperties=false on array-typed object schema: %+v", schema)
+	}
+	if makeNullableSchema(nil) != nil {
+		t.Fatal("expected nil for makeNullableSchema(nil)")
+	}
+	if isObjectSchema(map[string]any{"type": 123}) {
+		t.Fatal("expected false for non-string/non-slice type")
+	}
+
+	// toUsage nil
+	var nilUsage *chatUsageWire
+	if u := nilUsage.toUsage(); u.Total() != 0 {
+		t.Fatalf("nil toUsage = %+v", u)
+	}
+
+	// ParseChatCompletionsResponse error paths
+	if _, err := ParseChatCompletionsResponse(strings.NewReader("{bad")); err == nil {
+		t.Fatal("expected decode error")
+	}
+	if _, err := ParseChatCompletionsResponse(strings.NewReader(`{"error":{"message":"rate limit","type":"rate_limit_error"}}`)); err == nil || !strings.Contains(err.Error(), "rate_limit_error") {
+		t.Fatalf("expected typed error, got %v", err)
+	}
+	if _, err := ParseChatCompletionsResponse(strings.NewReader(`{"error":{"message":"plain err"}}`)); err == nil || !strings.Contains(err.Error(), "plain err") {
+		t.Fatalf("expected plain error, got %v", err)
+	}
+	if _, err := ParseChatCompletionsResponse(strings.NewReader(`{"choices":[]}`)); err == nil || !strings.Contains(err.Error(), "empty choices") {
+		t.Fatalf("expected empty choices error, got %v", err)
+	}
+
+	// StreamChatCompletionsEvents: upstream error, comment data skipped, empty tool delta skipped, StopEnd->StopToolCall coercion, early consumer break
+	errEvents := iter.Seq2[SSEEvent, error](func(yield func(SSEEvent, error) bool) {
+		yield(SSEEvent{}, errors.New("upstream broke"))
+	})
+	var gotErr error
+	for _, err := range StreamChatCompletionsEvents(context.Background(), errEvents) {
+		gotErr = err
+	}
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "upstream broke") {
+		t.Fatalf("expected upstream error, got %v", gotErr)
+	}
+
+	sse := `data: :keepalive
+
+data: {"usage":{"prompt_tokens":1,"completion_tokens":2}}
+
+data: {"choices":[{"delta":{"reasoning":"r","content":"hi","tool_calls":[{"index":0},{"index":0,"id":"c1","function":{"name":"fn","arguments":"{}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":""},"extra_content":{"google":{"thought_signature":"sig"}}}]}}]}
+
+data: {"choices":[{"finish_reason":"stop"}]}
+`
+	var acc react.Accumulator
+	for ev, err := range StreamChatCompletions(context.Background(), strings.NewReader(sse)) {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		acc.Add(ev)
+	}
+	if acc.Response().StopReason != react.StopToolCall {
+		t.Fatalf("expected StopToolCall coercion, got %q", acc.Response().StopReason)
+	}
+
+	// Early break at each event
+	for stopAfter := 1; stopAfter <= 6; stopAfter++ {
+		n := 0
+		for range StreamChatCompletions(context.Background(), strings.NewReader(sse)) {
+			n++
+			if n >= stopAfter {
+				break
+			}
+		}
 	}
 }

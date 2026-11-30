@@ -2,8 +2,10 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"iter"
 	"strings"
 	"testing"
 
@@ -419,5 +421,155 @@ func TestBuildResponsesRequestBody_ReasoningEffort(t *testing.T) {
 	rObj2, ok := bodyOverride["reasoning"].(map[string]any)
 	if !ok || rObj2["effort"] != "high" || rObj2["summary"] != "detailed" {
 		t.Fatalf("expected Extra[reasoning] to win, got %#v", bodyOverride["reasoning"])
+	}
+}
+
+func TestResponsesRequestParseAndStreamEdgeCases(t *testing.T) {
+	temp := 0.7
+	strict := true
+	req := &react.Request{
+		Model:       "gpt-4o",
+		Temperature: &temp,
+		ResponseFormat: &react.ResponseFormat{
+			Description: "structured desc",
+			Schema:      json.RawMessage(`{"type":"object","properties":{"k":{"type":"string"}}}`),
+			Strict:      &strict,
+		},
+		Messages: []react.Message{
+			react.SystemText("sys msg"),
+			{
+				Role: react.RoleUser,
+				Content: []react.Part{
+					react.TextPart("look at this"),
+					react.ImageURLPart("https://example.com/img.png"),
+				},
+			},
+			{
+				Role:       react.RoleTool,
+				ToolCallID: "c1",
+				Content: []react.Part{
+					react.TextPart("line1"),
+					react.ImageURLPart("https://example.com/out.png"),
+				},
+			},
+		},
+		Tools:      []react.ToolSpec{{Name: "fn", Description: "d", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+		ToolChoice: "fn",
+	}
+	body := BuildResponsesRequestBody(req, false)
+	if body["temperature"] != 0.7 {
+		t.Fatalf("temperature = %v", body["temperature"])
+	}
+	tc := body["tool_choice"].(map[string]any)
+	if tc["type"] != "function" || tc["name"] != "fn" {
+		t.Fatalf("tool_choice = %+v", tc)
+	}
+	// buildResponsesTextFormat fallbacks
+	if f := buildResponsesTextFormat(&react.ResponseFormat{Type: "json_schema", Schema: json.RawMessage(`{bad`)}); f["type"] != "json_schema" {
+		t.Fatalf("bad schema fallback = %+v", f)
+	}
+	if f := buildResponsesTextFormat(&react.ResponseFormat{}); f["type"] != "json_object" {
+		t.Fatalf("empty format fallback = %+v", f)
+	}
+
+	// mapResponsesStopReason branches
+	if r := mapResponsesStopReason(false, &ResponsesIncompleteDetails{Reason: "content_filter"}); r != react.StopContentFilter {
+		t.Fatalf("content_filter = %q", r)
+	}
+	if r := mapResponsesStopReason(false, &ResponsesIncompleteDetails{Reason: "custom"}); r != react.StopOther {
+		t.Fatalf("custom = %q", r)
+	}
+
+	// ParseResponsesResponse error and fallback paths
+	if _, err := ParseResponsesResponse(strings.NewReader("{bad")); err == nil {
+		t.Fatal("expected decode error")
+	}
+	if _, err := ParseResponsesResponse(strings.NewReader(`{"error":{"message":"plain resp err"}}`)); err == nil || !strings.Contains(err.Error(), "plain resp err") {
+		t.Fatalf("expected plain resp error, got %v", err)
+	}
+	if _, err := ParseResponsesResponse(strings.NewReader(`{"status":"failed"}`)); err == nil || !strings.Contains(err.Error(), "response failed") {
+		t.Fatalf("expected failed status error, got %v", err)
+	}
+	resp, err := ParseResponsesResponse(strings.NewReader(`{
+		"status":"completed",
+		"output_text":"fallback text",
+		"output":[
+			{"type":"reasoning","summary":[{"type":"summary_text","text":"sum think"}]},
+			{"type":"function_call","id":"item_id_fallback","name":"fn","arguments":""}
+		]
+	}`))
+	if err != nil {
+		t.Fatalf("unexpected parse error: %v", err)
+	}
+	if resp.Message.Text() != "fallback text" || resp.Reasoning != "sum think" || resp.Message.ToolCalls[0].ID != "item_id_fallback" {
+		t.Fatalf("unexpected fallback parse result: %+v", resp)
+	}
+
+	// StreamResponsesEvents: upstream error, invalid JSON, blank/comment skip, eventType from JSON type, response.failed, response.incomplete without details, early break
+	errEvents := iter.Seq2[SSEEvent, error](func(yield func(SSEEvent, error) bool) {
+		yield(SSEEvent{}, errors.New("net err"))
+	})
+	var gotErr error
+	for _, err := range StreamResponsesEvents(context.Background(), errEvents) {
+		gotErr = err
+	}
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "net err") {
+		t.Fatalf("expected net err, got %v", gotErr)
+	}
+
+	// Invalid JSON
+	var jsonErr error
+	for _, err := range StreamResponses(context.Background(), strings.NewReader("data: not-json\n\n")) {
+		jsonErr = err
+	}
+	if jsonErr == nil || !strings.Contains(jsonErr.Error(), "invalid json") {
+		t.Fatalf("expected invalid json error, got %v", jsonErr)
+	}
+
+	// response.failed
+	var failErr error
+	for _, err := range StreamResponses(context.Background(), strings.NewReader("data: {\"type\":\"response.failed\"}\n\n")) {
+		failErr = err
+	}
+	if failErr == nil || !strings.Contains(failErr.Error(), "provider stream error") {
+		t.Fatalf("expected response.failed error, got %v", failErr)
+	}
+
+	// Full stream using JSON `type` field + item.ID fallback + response.incomplete without details + early breaks
+	sse := `data: :comment-line
+
+data: {"type":"response.reasoning.delta","delta":"think"}
+
+data: {"type":"response.output_text.delta","delta":"hello"}
+
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_id","type":"function_call","name":"fn"}}
+
+data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"a\":1}"}
+
+data: {"type":"response.output_item.added","output_index":1,"item":{"id":"fc_id2","type":"function_call","name":"fn2"}}
+
+data: {"type":"response.function_call_arguments.done","output_index":1,"arguments":"{\"b\":2}"}
+
+data: {"type":"response.incomplete","response":{"usage":{"input_tokens":2,"output_tokens":3}}}
+`
+	var acc react.Accumulator
+	for ev, err := range StreamResponses(context.Background(), strings.NewReader(sse)) {
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		acc.Add(ev)
+	}
+	if len(acc.Response().Message.ToolCalls) != 2 || acc.Response().Message.ToolCalls[0].ID != "fc_id" {
+		t.Fatalf("unexpected streamed tool calls: %+v", acc.Response().Message.ToolCalls)
+	}
+
+	for stopAfter := 1; stopAfter <= 8; stopAfter++ {
+		n := 0
+		for range StreamResponses(context.Background(), strings.NewReader(sse)) {
+			n++
+			if n >= stopAfter {
+				break
+			}
+		}
 	}
 }
