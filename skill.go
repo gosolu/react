@@ -216,12 +216,11 @@ func (s *Skill) Files() ([]string, error) {
 			rel = p
 		}
 		if rel != FileName {
-			if s.rootDir != "" {
-				if _, err := s.resolveSafeOSPath(rel); err != nil {
-					return nil
-				}
+			if s.rootDir == "" {
+				out = append(out, rel)
+			} else if _, rerr := s.resolveSafeOSPath(rel); rerr == nil {
+				out = append(out, rel)
 			}
-			out = append(out, rel)
 		}
 		return nil
 	})

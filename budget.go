@@ -346,20 +346,6 @@ func (b *runBudget) checkRequestTokens(est int) BudgetLimit {
 	return ""
 }
 
-// addUsage records tokens spent by a completed model call.
-func (b *runBudget) addUsage(u Usage) {
-	s := b.state
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	for f := b.frame; f != nil; f = f.parent {
-		f.counters.usage.Add(u)
-		if limit := checkFrameLocked(f, f.counters, now); limit != "" {
-			noteChainLocked(b.frame, f, limit)
-		}
-	}
-}
-
 // usage returns this run's share of token usage.
 func (b *runBudget) usage() Usage {
 	b.state.mu.Lock()
