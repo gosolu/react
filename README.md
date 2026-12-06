@@ -10,90 +10,22 @@ Features a unified ReAct (Reasoning + Acting) loop with support for both streami
 
 ## Features
 
-- **Unified Top-Level Package:** Core primitives (`Agent`, `Tool`, `Skill`, `Policy`, `Store`, `Hook`, `Event`, `Plugin`, `ContextManager`) are all directly exported by `github.com/gosolu/react`.
-- **Unified ReAct Engine:** A single loop powers both non-streaming (`Run`) and streaming (`Stream`) execution.
-- **Go 1.23+ Iterators:** Streaming exposes range-over-func iterators (`iter.Seq2[Event, error]`) with cancellation on break.
-- **Zero External Dependencies:** Built 100% on the Go standard library (no third-party dependencies required). Native HTTP clients, SSE parsers, and a built-in YAML frontmatter parser for skills.
-- **Provider Abstraction:**
-  - `provider/openrouter`: OpenRouter unified model gateway (`/api/v1/chat/completions` default, plus `/api/v1/responses`), with app attribution headers (`HTTP-Referer`, `X-OpenRouter-Title`, `X-OpenRouter-Categories`), `reasoning_effort`, and multi-turn `reasoning_details` preservation.
-  - `provider/gemini`: Google Gemini `v1beta` API client supporting the Interactions API (`/v1beta/interactions`), with thought signatures (`thoughtSignature`), tool-call finish reason mapping, and schema sanitization.
-  - `provider/deepseek`: Native DeepSeek API client with vision (`deepseek-flash`), reasoning (`deepseek-reasoner` / R1), supporting both Chat Completions and Responses API (`/responses`).
-  - `provider/opencode`: OpenCode Go curated model gateway with client User-Agent and session routing (`x-opencode-session`), supporting both Chat Completions and Responses API.
-  - `provider/openai`: Works with OpenAI and OpenAI-compatible endpoints, supporting both standard Chat Completions and the new Responses API (`/responses`).
-  - `provider/anthropic`: Anthropic Messages API.
-  - `provider/mock`: Scripted provider for deterministic testing and offline development.
-- **Type-safe Tools:**
-  - Generics-based tool definitions (`react.NewTool[In, Out](...)`).
-  - Automatic JSON Schema generation via reflection with support for struct tags (`desc`, `enum`, `omitempty`, `required`).
-  - Parallel tool execution with semaphore bounds, per-tool timeouts, and panic recovery.
-- **Bounded Runs:**
-  - Opt-in budget limits for model calls, tool calls, request tokens, total tokens, and wall time (`react.WithBudget`), enforced across sub-agents.
-  - Per-call model timeout (`react.WithModelTimeout`) and explicit budget/timeout stop reasons.
-- **Bounded Tool Rendering:**
-  - `react.WithMaxToolOutput` / `react.WithToolMaxOutput` bound tool output. `EventToolResult` carries the bounded result with `ToolResult.Truncated` and the call duration.
-  - `Result.RunID`, `Result.Duration`, and `Result.Budget` round out run-level accounting.
-- **Progressive Disclosure Skills:**
-  - `SKILL.md` folders with YAML frontmatter.
-  - Only the catalog is advertised up-front; full instructions are lazily loaded on demand via `activate_skill`.
-  - Directory-traversal protected `read_skill_file` tool.
-- **In-Process Plugins:**
-  - Modular plugins can register tools, middleware, skills, hooks, and system prompt fragments.
-- **Comprehensive Lifecycle Hooks:**
-  - Prompt & Turn: `BeforePrompt` (block/transform input), `BeforeStop` (block stopping to enforce verification), `OnStopFailure`.
-  - Tool Execution: `BeforeTool` (allow, deny, override result, rewrite arguments, inject context), `AfterTool`, `OnToolFailure`, `AfterToolBatch`.
-  - Matcher Patterns: `MatchTool`, `MatchToolAfter` glob matching.
-  - Model & Context: `BeforeModel`, `AfterModel`, `PreCompact`, `PostCompact`, and dynamic `<system-reminder>` context injection.
-  - Permissions & Delegation: `OnPermissionRequest` (automated approval), `OnPermissionDenied`, `SubagentStart`, `SubagentStop`.
-- **Pluggable Session Memory:**
-  - Built-in concurrency-safe `InMemory` store.
-  - Open `react.Store` interface to connect custom backends (Redis, PostgreSQL, etc.).
-- **Context Window Management:**
-  - Sliding window (`react.ContextWindow`) that preserves tool-call / tool-result message integrity.
-  - LLM-based summarizer (`react.ContextSummarizer`) with caching.
-- **Permission & Safety:**
-  - Rule-based policy (`ReadOnly` auto-allowed, `Destructive` requires approval).
-  - Human-in-the-loop approval interface (`react.PermissionApprover`).
-- **Sub-Agents (`agent.AsTool`):**
-  - Expose any agent as a tool to parent agents with depth tracking and forwarded event streams.
-- **CLI REPL (`cmd/react`):**
-  - Ready-to-use terminal interface with live streaming, slash commands (`/tools`, `/skills`, `/reset`, `/exit`), and interactive `[y/N]` approval prompts for destructive tools.
-
----
-
-## Directory Structure
-
-```
-react/
-├── agent.go, loop.go, run.go, subagent.go, options.go, event.go  # Core ReAct loop, events, options, sub-agents
-├── budget.go, validate.go                                        # Run budgets, usage accounting, config validation
-├── tool.go, tool_*.go                                            # Generic tools, JSON schema, executor, middleware
-├── skill.go, skill_*.go                                          # SKILL.md parser, registry, activation tools
-├── hook.go                                                       # RunContext and lifecycle hooks
-├── memory.go                                                     # Session store interface and in-memory implementation
-├── contextmgr.go, contextmgr_summarize.go                        # Context window sliding window & summarization
-├── permission.go                                                 # Permission policies and approver interfaces
-├── plugin.go                                                     # Plugin interface & Registrar
-├── cmd/react/                                                    # Interactive CLI REPL application
-├── examples/
-│   ├── basic/                                                    # Minimal non-streaming example
-│   ├── plugin/                                                   # In-process plugin & skill folder example
-│   └── streaming/                                                # Streaming example using iter.Seq2
-├── provider.go, message.go, stream.go                          # Messages, streaming accumulator, provider interface
-└── provider/                                                          # Provider abstraction and HTTP clients
-    ├── anthropic/                                                # Anthropic Messages API client
-    ├── deepseek/                                                 # DeepSeek API client (vision, chat, reasoner)
-    ├── gemini/                                                   # Google Gemini v1beta API client (thoughtSignature, tool calling)
-    ├── mock/                                                     # Scripted mock provider for testing
-    ├── opencode/                                                 # OpenCode Go gateway client (session & UA headers)
-    ├── openrouter/                                               # OpenRouter unified gateway client (Chat Completions & Responses)
-    └── openai/                                                   # OpenAI-compatible API client
-```
+- **Streaming & Non-Streaming ReAct Loop:** Unified execution via `Agent.Run` and `Agent.Stream` (with cancellation on break).
+- **Multi-Provider Support:** Built-in clients for OpenAI, Anthropic, DeepSeek, Google Gemini, OpenRouter, OpenCode Go, and an offline `provider/mock` for testing.
+- **Type-Safe Tools:** Generics-based tool definitions (`react.NewTool[In, Out](...)`) with automatic JSON Schema generation (`desc`, `enum`, `omitempty`, `required`), bounded parallel execution, timeouts, and panic recovery.
+- **KV Prompt-Cache Friendly Assembly:** Static-first ranked `PromptSection`s, diff-gated and throttled dynamic `ContextSource`s, durable `<system-reminder>` reminders, deterministic tool ordering, prefix-reusing summarization, and Anthropic/OpenAI/DeepSeek cache controls.
+- **Bounded Runs & Output Limits:** Opt-in limits for model calls, tool calls, request tokens, total tokens, and wall time (`react.WithBudget`), per-call model timeouts (`react.WithModelTimeout`), and bounded tool outputs (`react.WithMaxToolOutput`).
+- **Progressive Disclosure Skills:** `SKILL.md` folders advertised via a compact catalog and loaded lazily on demand with `activate_skill` and directory-traversal-protected `read_skill_file`.
+- **In-Process Plugins & Lifecycle Hooks:** Bundle tools, middleware, skills, hooks, prompt sections, and context sources in plugins; intercept prompts, tool calls, model calls, approvals, compaction, and stopping via `react.Hooks`.
+- **Pluggable Session Memory & Context Management:** Concurrency-safe `InMemory` and atomic `FileStore` backends behind `react.Store`, plus `ContextWindow`, pressure-gated `ToolResultPruner`, and `ContextSummarizer`.
+- **Permissions & Sub-Agents:** Rule-based policies (`ReadOnly` / `Destructive`), human-in-the-loop `PermissionApprover`, and agent delegation via `Agent.AsTool` and prefix-sharing `Agent.AsForkTool`.
+- **CLI REPL (`cmd/react`):** Terminal interface with live streaming, slash commands (`/tools`, `/skills`, `/reset`, `/exit`), and interactive `[y/N/a]` tool approval prompts.
 
 ---
 
 ## Installation
 
-Requires **Go 1.23+** (tested with Go 1.27):
+Requires **Go 1.23+**:
 
 ```bash
 go get github.com/gosolu/react
@@ -456,16 +388,6 @@ Interactive features:
 
 ---
 
-## Testing
-
-Run unit and race detector tests across the entire codebase:
-
-```bash
-go test -race ./...
-```
-
----
-
 ## License
 
-MIT License. See [LICENSE](LICENSE) for details.
+MIT License. See [LICENSE](LICENSE) for details. For contributor and coding-agent guidelines (repository layout, architecture invariants, and test/lint commands), see [AGENTS.md](AGENTS.md).
