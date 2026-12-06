@@ -451,3 +451,41 @@ func TestOpenAIGeminiThoughtSignature(t *testing.T) {
 		t.Fatalf("thought_signature mismatch: %+v", extra)
 	}
 }
+
+func TestOpenAISessionCacheKey(t *testing.T) {
+	var capturedBody map[string]any
+
+	mockClient := &stubClient{
+		postFunc: func(_ context.Context, _ string, _ map[string]string, body io.Reader) (io.ReadCloser, error) {
+			capturedBody = nil
+			_ = json.NewDecoder(body).Decode(&capturedBody)
+			return io.NopCloser(strings.NewReader(`{
+				"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+				"usage": {"prompt_tokens": 10, "completion_tokens": 5}
+			}`)), nil
+		},
+	}
+
+	p := New(provider.Config{APIKey: "k", Client: mockClient}, WithSessionCacheKey())
+	ctx := react.WithRunContext(context.Background(), &react.RunContext{SessionID: "sess-abc-123"})
+
+	// SessionID is forwarded as prompt_cache_key.
+	if _, err := p.Generate(ctx, &react.Request{Model: "gpt-4o", Messages: []react.Message{react.UserText("hi")}}); err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	if capturedBody["prompt_cache_key"] != "sess-abc-123" {
+		t.Fatalf("prompt_cache_key = %v, want sess-abc-123", capturedBody["prompt_cache_key"])
+	}
+
+	// Explicit Request.Extra["prompt_cache_key"] is not overwritten.
+	if _, err := p.Generate(ctx, &react.Request{
+		Model:    "gpt-4o",
+		Messages: []react.Message{react.UserText("hi")},
+		Extra:    map[string]any{"prompt_cache_key": "explicit-key"},
+	}); err != nil {
+		t.Fatalf("Generate explicit failed: %v", err)
+	}
+	if capturedBody["prompt_cache_key"] != "explicit-key" {
+		t.Fatalf("prompt_cache_key = %v, want explicit-key", capturedBody["prompt_cache_key"])
+	}
+}

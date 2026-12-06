@@ -480,3 +480,33 @@ func TestDeepSeekCachedTokensAndReasoningPersistence(t *testing.T) {
 		t.Errorf("expected reasoning_content on assistant, got %v", asst["reasoning_content"])
 	}
 }
+
+func TestDeepSeekSessionHeader(t *testing.T) {
+	var capturedHeaders map[string]string
+	var capturedBody map[string]any
+
+	mockClient := &stubClient{
+		postFunc: func(_ context.Context, _ string, headers map[string]string, body io.Reader) (io.ReadCloser, error) {
+			capturedHeaders = headers
+			_ = json.NewDecoder(body).Decode(&capturedBody)
+			return io.NopCloser(strings.NewReader(`{
+				"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+				"usage": {"prompt_tokens": 10, "completion_tokens": 5}
+			}`)), nil
+		},
+	}
+
+	p := New(provider.Config{APIKey: "k", Client: mockClient}, WithSessionHeader(""))
+	ctx := react.WithRunContext(context.Background(), &react.RunContext{SessionID: "ds-sess-42"})
+	if _, err := p.Generate(ctx, &react.Request{Model: ModelChat, Messages: []react.Message{react.UserText("hi")}}); err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+
+	if got := capturedHeaders[http.CanonicalHeaderKey(DefaultSessionHeader)]; got != "ds-sess-42" {
+		t.Fatalf("session header = %q, want ds-sess-42 (headers=%+v)", got, capturedHeaders)
+	}
+	// Session routing metadata must stay strictly outside the JSON body.
+	if _, leaked := capturedBody[DefaultSessionHeader]; leaked {
+		t.Fatalf("session header leaked into request body: %+v", capturedBody)
+	}
+}

@@ -65,6 +65,28 @@ func (u *Usage) Add(o Usage) {
 // Total returns input + output tokens.
 func (u Usage) Total() int { return u.InputTokens + u.OutputTokens }
 
+// CacheHitRatio returns the fraction of prompt tokens served from the KV cache
+// in [0, 1]. It returns 0 when no cached tokens were read.
+//
+// Providers report InputTokens either inclusively of cached tokens (OpenAI,
+// DeepSeek, Gemini) or exclusively of cached tokens (Anthropic). When
+// InputTokens is smaller than CacheReadTokens+CacheWriteTokens, the denominator
+// sums InputTokens + CacheReadTokens + CacheWriteTokens; otherwise InputTokens
+// is used as the total prompt token count.
+func (u Usage) CacheHitRatio() float64 {
+	if u.CacheReadTokens <= 0 {
+		return 0
+	}
+	totalPrompt := u.InputTokens
+	if totalPrompt < u.CacheReadTokens+u.CacheWriteTokens {
+		totalPrompt = u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens
+	}
+	if totalPrompt <= 0 {
+		return 0
+	}
+	return float64(u.CacheReadTokens) / float64(totalPrompt)
+}
+
 // ResponseFormat constrains a model's output format (e.g. JSON object or strict JSON Schema).
 type ResponseFormat struct {
 	// Type is "json_schema" or "json_object". When Schema is non-empty and Type is "",

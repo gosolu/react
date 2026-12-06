@@ -52,8 +52,8 @@ func (a *Agent) Validate() error {
 	if err := validateResponseFormat(a.cfg.responseFormat); err != nil {
 		errs = append(errs, err)
 	}
-	if cs, ok := a.cfg.ctxManager.(*ContextSummarizer); ok && cs != nil && cs.Provider == nil {
-		errs = append(errs, errors.New("agent: context summarizer provider is required"))
+	if err := validateContextManager(a.cfg.ctxManager); err != nil {
+		errs = append(errs, err)
 	}
 	if a.skills != nil {
 		if err := a.skills.Validate(); err != nil {
@@ -108,6 +108,22 @@ func validateToolSpec(spec ToolSpec) error {
 		errs = append(errs, fmt.Errorf("agent: tool %q has a negative max output", spec.Name))
 	}
 	return errors.Join(errs...)
+}
+
+func validateContextManager(cm ContextManager) error {
+	switch m := cm.(type) {
+	case *ContextSummarizer:
+		if m != nil && m.Provider == nil {
+			return errors.New("agent: context summarizer provider is required")
+		}
+	case ToolResultPruner:
+		return validateContextManager(m.Fallback)
+	case *ToolResultPruner:
+		if m != nil {
+			return validateContextManager(m.Fallback)
+		}
+	}
+	return nil
 }
 
 func validateDuration(name string, d time.Duration) error {

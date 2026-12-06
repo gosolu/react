@@ -903,3 +903,83 @@ func TestAnthropicHardeningErrorsAndHeaders(t *testing.T) {
 		t.Fatalf("expected context.Canceled, got %v", cancelErr)
 	}
 }
+
+func TestAnthropicPromptCacheAndMidHistorySystem(t *testing.T) {
+	var capturedBody map[string]any
+
+	mockClient := &stubClient{
+		postFunc: func(_ context.Context, _ string, _ map[string]string, body io.Reader) (io.ReadCloser, error) {
+			_ = json.NewDecoder(body).Decode(&capturedBody)
+			return io.NopCloser(strings.NewReader(`{
+				"id": "msg_cache",
+				"type": "message",
+				"role": "assistant",
+				"content": [{"type": "text", "text": "ok"}],
+				"stop_reason": "end_turn",
+				"usage": {"input_tokens": 10, "output_tokens": 5, "cache_read_input_tokens": 900, "cache_creation_input_tokens": 90}
+			}`)), nil
+		},
+	}
+
+	p := New(provider.Config{APIKey: "ant-key", Client: mockClient}, WithCacheTTL("1h"))
+	req := &react.Request{
+		Model:  "claude-sonnet-4-5",
+		System: "Base system.",
+		Tools: []react.ToolSpec{
+			{Name: "alpha", Description: "first", InputSchema: json.RawMessage(`{"type":"object"}`)},
+			{Name: "beta", Description: "second", InputSchema: json.RawMessage(`{"type":"object"}`)},
+		},
+		Messages: []react.Message{
+			react.SystemText("Leading system."),
+			react.UserText("hello"),
+			react.AssistantText("hi"),
+			react.SystemText("Mid-conversation update."),
+		},
+	}
+	if _, err := p.Generate(context.Background(), req); err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+
+	// 1. System prompt is serialized as cached content blocks containing ONLY base + leading system.
+	sysBlocks, ok := capturedBody["system"].([]any)
+	if !ok || len(sysBlocks) != 1 {
+		t.Fatalf("expected 1 cached system block, got %+v", capturedBody["system"])
+	}
+	sys0 := sysBlocks[0].(map[string]any)
+	if sys0["text"] != "Base system.\n\nLeading system." {
+		t.Fatalf("mid-conversation system leaked into top-level system: %q", sys0["text"])
+	}
+	sysCC := sys0["cache_control"].(map[string]any)
+	if sysCC["type"] != "ephemeral" || sysCC["ttl"] != "1h" {
+		t.Fatalf("unexpected system cache_control: %+v", sysCC)
+	}
+
+	// 2. Last tool carries cache_control, earlier tool does not.
+	tools := capturedBody["tools"].([]any)
+	if _, has := tools[0].(map[string]any)["cache_control"]; has {
+		t.Fatalf("expected cache_control only on last tool, got on first: %+v", tools[0])
+	}
+	toolCC := tools[1].(map[string]any)["cache_control"].(map[string]any)
+	if toolCC["type"] != "ephemeral" || toolCC["ttl"] != "1h" {
+		t.Fatalf("unexpected tool cache_control: %+v", toolCC)
+	}
+
+	// 3. Mid-conversation RoleSystem converted in-place to <system-reminder> user message with cache_control.
+	msgs := capturedBody["messages"].([]any)
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 messages (user, assistant, user reminder), got %d: %+v", len(msgs), msgs)
+	}
+	lastMsg := msgs[2].(map[string]any)
+	if lastMsg["role"] != "user" {
+		t.Fatalf("expected mid-conversation system converted to user role, got %v", lastMsg["role"])
+	}
+	lastBlocks := lastMsg["content"].([]any)
+	lastBlk := lastBlocks[len(lastBlocks)-1].(map[string]any)
+	if !strings.Contains(lastBlk["text"].(string), "<system-reminder>\nMid-conversation update.\n</system-reminder>") {
+		t.Fatalf("expected <system-reminder> wrapper, got %q", lastBlk["text"])
+	}
+	msgCC := lastBlk["cache_control"].(map[string]any)
+	if msgCC["type"] != "ephemeral" || msgCC["ttl"] != "1h" {
+		t.Fatalf("unexpected message cache_control: %+v", msgCC)
+	}
+}

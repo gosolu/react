@@ -1,9 +1,12 @@
 package react
 
 import (
+	"cmp"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sync"
 )
 
@@ -84,4 +87,54 @@ func (r *ToolRegistry) Len() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	return len(r.order)
+}
+
+// orderToolSpecs returns a defensively cloned, canonicalized slice of specs in
+// deterministic prompt-cache order. Any names listed in explicitOrder appear
+// first in that exact order; remaining tools follow sorted by UTF-8 byte order
+// (cmp.Compare) so plugin registration order never perturbs the KV prefix.
+func orderToolSpecs(specs []ToolSpec, explicitOrder []string) []ToolSpec {
+	if len(specs) == 0 {
+		return nil
+	}
+	out := make([]ToolSpec, len(specs))
+	for i, s := range specs {
+		s.InputSchema = canonicalizeJSON(s.InputSchema)
+		out[i] = s
+	}
+	rank := make(map[string]int, len(explicitOrder))
+	for i, name := range explicitOrder {
+		if _, exists := rank[name]; !exists {
+			rank[name] = i
+		}
+	}
+	slices.SortFunc(out, func(a, b ToolSpec) int {
+		ra, aExplicit := rank[a.Name]
+		rb, bExplicit := rank[b.Name]
+		switch {
+		case aExplicit && bExplicit:
+			return cmp.Compare(ra, rb)
+		case aExplicit:
+			return -1
+		case bExplicit:
+			return 1
+		default:
+			return cmp.Compare(a.Name, b.Name)
+		}
+	})
+	return out
+}
+
+func cloneToolSpecs(specs []ToolSpec) []ToolSpec {
+	if len(specs) == 0 {
+		return nil
+	}
+	out := make([]ToolSpec, len(specs))
+	for i, s := range specs {
+		if s.InputSchema != nil {
+			s.InputSchema = append(json.RawMessage(nil), s.InputSchema...)
+		}
+		out[i] = s
+	}
+	return out
 }

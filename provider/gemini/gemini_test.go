@@ -1109,3 +1109,49 @@ func TestGeminiInteractionsHardening(t *testing.T) {
 		t.Fatalf("expected usage from interaction.requires_action, got %+v", resp.Usage)
 	}
 }
+
+func TestGeminiMidHistorySystemPreservesSystemInstruction(t *testing.T) {
+	var capturedBody map[string]any
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewDecoder(r.Body).Decode(&capturedBody)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintln(w, `{
+			"id": "int_mid_sys",
+			"status": "completed",
+			"steps": [{"type": "model_output", "content": [{"type": "text", "text": "ok"}]}]
+		}`)
+	}))
+	defer ts.Close()
+
+	p := New(provider.Config{APIKey: "test-key", BaseURL: ts.URL})
+	req := &react.Request{
+		Model:  ModelGemini38Flash,
+		System: "Base system.",
+		Messages: []react.Message{
+			react.SystemText("Leading system."),
+			react.UserText("hello"),
+			react.AssistantText("hi"),
+			react.SystemText("Mid-conversation policy change."),
+		},
+	}
+	if _, err := p.Generate(context.Background(), req); err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+
+	if got := capturedBody["system_instruction"]; got != "Base system.\n\nLeading system." {
+		t.Fatalf("system_instruction = %q, expected only base + leading system", got)
+	}
+	steps, ok := capturedBody["input"].([]any)
+	if !ok || len(steps) != 3 {
+		t.Fatalf("expected 3 interaction steps, got %+v", capturedBody["input"])
+	}
+	last := steps[2].(map[string]any)
+	if last["type"] != "user_input" {
+		t.Fatalf("expected mid-conversation system converted to user_input step, got %+v", last)
+	}
+	content := last["content"].([]any)[0].(map[string]any)
+	if !strings.Contains(content["text"].(string), "<system-reminder>\nMid-conversation policy change.\n</system-reminder>") {
+		t.Fatalf("unexpected converted mid-history system text: %q", content["text"])
+	}
+}

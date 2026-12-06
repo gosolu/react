@@ -26,14 +26,18 @@ var (
 
 // Agent is an immutable, concurrency-safe agent. Create with New.
 type Agent struct {
-	cfg        config
-	registry   *ToolRegistry
-	skills     *SkillRegistry
-	system     string
-	middleware []ToolMiddleware
-	hooks      HookChain
-	plugins    []Plugin
+	cfg              config
+	registry         *ToolRegistry
+	skills           *SkillRegistry
+	system           string
+	baseSections     map[string]promptSectionSnapshot
+	contextSources   []ContextSource
+	orderedBaseSpecs []ToolSpec
+	middleware       []ToolMiddleware
+	hooks            HookChain
+	plugins          []Plugin
 
+	promptStates promptStateStore
 	sessionMu    sync.Mutex
 	sessionGates map[string]*sessionGate
 	closeOnce    sync.Once
@@ -88,7 +92,11 @@ func New(opts ...Option) (*Agent, error) {
 		}
 	}
 
-	reg := &registrar{a: a, skillSources: append([]SkillSource(nil), cfg.skillSources...)}
+	reg := &registrar{
+		a:                  a,
+		skillSources:       append([]SkillSource(nil), cfg.skillSources...),
+		pluginPromptCounts: map[string]int{},
+	}
 	for _, p := range cfg.plugins {
 		if p == nil {
 			_ = a.Close()
@@ -118,15 +126,37 @@ func New(opts ...Option) (*Agent, error) {
 		}
 	}
 
-	var parts []string
+	sections := make([]PromptSection, 0, 2+len(cfg.promptSections)+len(reg.sections))
 	if s := strings.TrimSpace(cfg.system); s != "" {
-		parts = append(parts, s)
+		sections = append(sections, PromptSection{
+			Name:    "base",
+			Order:   PromptOrderBase,
+			Content: s,
+		})
 	}
-	parts = append(parts, reg.prompts...)
+	sections = append(sections, cfg.promptSections...)
+	sections = append(sections, reg.sections...)
+
+	allSources := make([]ContextSource, 0, len(cfg.contextSources)+len(reg.contextSources)+1)
+	allSources = append(allSources, cfg.contextSources...)
+	allSources = append(allSources, reg.contextSources...)
+
 	if cat := a.skills.Catalog(); cat != "" {
-		parts = append(parts, cat)
+		if cfg.dynamicSkillCatalog {
+			allSources = append(allSources, skillCatalogContextSource(a.skills))
+		} else {
+			sections = append(sections, PromptSection{
+				Name:    "skills:catalog",
+				Order:   PromptOrderSkills,
+				Content: cat,
+			})
+		}
 	}
-	a.system = strings.Join(parts, "\n\n")
+
+	a.system, a.baseSections = assemblePromptSections(sections)
+	a.contextSources = sortContextSources(allSources)
+	a.orderedBaseSpecs = orderToolSpecs(a.registry.Specs(), cfg.toolOrder)
+
 	if err := a.Validate(); err != nil {
 		_ = a.Close()
 		return nil, err
@@ -140,8 +170,8 @@ func (a *Agent) Name() string { return a.cfg.name }
 // SystemPrompt returns the fully assembled system prompt.
 func (a *Agent) SystemPrompt() string { return a.system }
 
-// Tools returns the specs of all registered tools.
-func (a *Agent) Tools() []ToolSpec { return a.registry.Specs() }
+// Tools returns the deterministically ordered specs of all registered base tools.
+func (a *Agent) Tools() []ToolSpec { return cloneToolSpecs(a.orderedBaseSpecs) }
 
 // Skills returns all loaded skills.
 func (a *Agent) Skills() []*Skill { return a.skills.List() }
@@ -207,13 +237,17 @@ func (a *Agent) Close() error {
 	return a.closeErr
 }
 
-// registrar implements Registrar during New.
+// registrar implements Registrar and PromptSectionRegistrar during New.
 type registrar struct {
-	a            *Agent
-	current      string
-	prompts      []string
-	skillSources []SkillSource
+	a                  *Agent
+	current            string
+	pluginPromptCounts map[string]int
+	sections           []PromptSection
+	contextSources     []ContextSource
+	skillSources       []SkillSource
 }
+
+var _ PromptSectionRegistrar = (*registrar)(nil)
 
 func (r *registrar) AddTool(t Tool) error {
 	if err := r.a.registry.Register(t); err != nil {
@@ -228,7 +262,23 @@ func (r *registrar) AddSkillSource(src SkillSource) { r.skillSources = append(r.
 func (r *registrar) AddHooks(h Hooks)               { r.a.hooks = append(r.a.hooks, h) }
 func (r *registrar) AddSystemPrompt(s string) {
 	if s = strings.TrimSpace(s); s != "" {
-		r.prompts = append(r.prompts, s)
+		idx := r.pluginPromptCounts[r.current]
+		r.pluginPromptCounts[r.current] = idx + 1
+		r.sections = append(r.sections, PromptSection{
+			Name:    fmt.Sprintf("plugin:%s:%04d", r.current, idx),
+			Order:   PromptOrderPlugins,
+			Content: s,
+		})
+	}
+}
+
+func (r *registrar) AddPromptSection(section PromptSection) {
+	r.sections = append(r.sections, section)
+}
+
+func (r *registrar) AddContextSource(src ContextSource) {
+	if src != nil {
+		r.contextSources = append(r.contextSources, src)
 	}
 }
 

@@ -15,6 +15,44 @@ type ContextManager interface {
 	Fit(ctx context.Context, system string, msgs []Message, budget int) ([]Message, error)
 }
 
+// PromptFitInput carries the full prompt envelope for cache-aware context
+// managers that account for tool schemas and reuse the warm prompt prefix
+// during compaction.
+type PromptFitInput struct {
+	Model  string
+	System string
+	Tools  []ToolSpec
+	Msgs   []Message
+	Budget int
+}
+
+// RequestContextManager is optionally implemented by ContextManagers that
+// consume the full prompt envelope (system, tools, model, and messages) and
+// report whether compaction occurred.
+type RequestContextManager interface {
+	FitPrompt(ctx context.Context, in PromptFitInput) (msgs []Message, compacted bool, err error)
+}
+
+func estimateToolsTokens(tools []ToolSpec) int {
+	n := 0
+	for _, t := range tools {
+		n += EstimateText(t.Name) + EstimateText(t.Description) + EstimateText(string(t.InputSchema))
+	}
+	return n
+}
+
+func fitPrompt(ctx context.Context, m ContextManager, in PromptFitInput) ([]Message, bool, error) {
+	if rcm, ok := m.(RequestContextManager); ok {
+		return rcm.FitPrompt(ctx, in)
+	}
+	out, err := m.Fit(ctx, in.System, in.Msgs, in.Budget)
+	if err != nil {
+		return nil, false, err
+	}
+	compacted := len(out) < len(in.Msgs)
+	return out, compacted, nil
+}
+
 // TokenEstimator estimates the token count of a message.
 type TokenEstimator func(Message) int
 
@@ -83,31 +121,48 @@ func lastUserUnit(msgs []Message, us []unit) int {
 // ContextWindow drops the oldest messages until the conversation fits. It always
 // keeps the most recent user message and everything after it, and makes the
 // retained history start with a user message.
+//
+// Setting TargetRatio in (0, 1) (for example 0.7) adds hysteresis: once the
+// history exceeds budget, ContextWindow trims down to TargetRatio*avail so
+// subsequent turns append onto a stable KV prefix instead of shifting the
+// window on every turn.
 type ContextWindow struct {
-	Estimator TokenEstimator
+	Estimator   TokenEstimator
+	TargetRatio float64
 }
 
 // Fit implements ContextManager.
 func (w ContextWindow) Fit(_ context.Context, system string, msgs []Message, budget int) ([]Message, error) {
-	return window(system, msgs, budget, estimator(w.Estimator)), nil
+	out, _ := windowWithTarget(system, nil, msgs, budget, w.TargetRatio, estimator(w.Estimator))
+	return out, nil
 }
 
-func window(system string, msgs []Message, budget int, est TokenEstimator) []Message {
+// FitPrompt implements RequestContextManager.
+func (w ContextWindow) FitPrompt(_ context.Context, in PromptFitInput) ([]Message, bool, error) {
+	out, compacted := windowWithTarget(in.System, in.Tools, in.Msgs, in.Budget, w.TargetRatio, estimator(w.Estimator))
+	return out, compacted, nil
+}
+
+func windowWithTarget(system string, tools []ToolSpec, msgs []Message, budget int, targetRatio float64, est TokenEstimator) ([]Message, bool) {
 	if budget <= 0 || len(msgs) == 0 {
-		return msgs
+		return msgs, false
 	}
-	avail := budget - EstimateText(system)
+	avail := budget - EstimateText(system) - estimateToolsTokens(tools)
 	us := splitUnits(msgs, est)
 	total := 0
 	for _, u := range us {
 		total += u.tokens
 	}
 	if total <= avail {
-		return msgs
+		return msgs, false
+	}
+	target := avail
+	if targetRatio > 0 && targetRatio < 1 && avail > 0 {
+		target = int(targetRatio * float64(avail))
 	}
 	keep := lastUserUnit(msgs, us)
 	start := 0
-	for total > avail && start < keep {
+	for total > target && start < keep {
 		total -= us[start].tokens
 		start++
 	}
@@ -116,11 +171,11 @@ func window(system string, msgs []Message, budget int, est TokenEstimator) []Mes
 		start++
 	}
 	// If the latest user turn itself has multiple tool-calling units and still
-	// exceeds avail, preserve the user message and newest unit while dropping
+	// exceeds target, preserve the user message and newest unit while dropping
 	// oldest intermediate tool units.
-	if total > avail && start == keep && keep+1 < len(us)-1 {
+	if total > target && start == keep && keep+1 < len(us)-1 {
 		midStart := keep + 1
-		for total > avail && midStart < len(us)-1 {
+		for total > target && midStart < len(us)-1 {
 			total -= us[midStart].tokens
 			midStart++
 		}
@@ -130,8 +185,9 @@ func window(system string, msgs []Message, budget int, est TokenEstimator) []Mes
 			out := make([]Message, 0, len(head)+len(tail))
 			out = append(out, head...)
 			out = append(out, tail...)
-			return out
+			return out, true
 		}
 	}
-	return msgs[us[start].start:]
+	out := msgs[us[start].start:]
+	return out, len(out) < len(msgs)
 }

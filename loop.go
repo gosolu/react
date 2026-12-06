@@ -244,6 +244,12 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 	} else {
 		history = CloneMessages(rcfg.history)
 	}
+	promptState := a.promptStates.getOrCreate(sessionID, a.baseSections, history)
+
+	if rcfg.forkIdentity != "" {
+		rc.AddContext(rcfg.forkIdentity)
+	}
+
 	user := Message{Role: RoleUser}
 	if input != "" {
 		user.Content = append(user.Content, TextPart(sanitizeSystemReminderTags(input)))
@@ -275,8 +281,25 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 	if rcfg.model != "" {
 		model = rcfg.model
 	}
-	specs := activeReg.Specs()
+	effectiveSystem := a.system
+	if rcfg.forkSystem != nil {
+		effectiveSystem = *rcfg.forkSystem
+	}
+	specs := a.orderedBaseSpecs
+	if len(rcfg.tools) > 0 {
+		runSpecs := make([]ToolSpec, len(rcfg.tools))
+		for i, t := range rcfg.tools {
+			runSpecs[i] = t.Spec()
+		}
+		// Keep run-scoped tools appended after sorted base tools so adding run
+		// tools never shifts base tool schema offsets in the KV cache.
+		runSpecs = orderToolSpecs(runSpecs, nil)
+		specs = make([]ToolSpec, 0, len(a.orderedBaseSpecs)+len(runSpecs))
+		specs = append(specs, a.orderedBaseSpecs...)
+		specs = append(specs, runSpecs...)
+	}
 
+	var pTracker prefixTracker
 	emit(Event{Type: EventRunStart})
 
 	for turn := 1; ; turn++ {
@@ -299,7 +322,13 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		}
 
 		a.hooks.PreCompact(ctx, rc, len(history))
-		msgs, ferr := a.cfg.ctxManager.Fit(ctx, a.system, history, a.cfg.contextBudget)
+		msgs, compacted, ferr := fitPrompt(ctx, a.cfg.ctxManager, PromptFitInput{
+			Model:  model,
+			System: effectiveSystem,
+			Tools:  specs,
+			Msgs:   history,
+			Budget: a.cfg.contextBudget,
+		})
 		if ferr != nil {
 			if errors.Is(ferr, ErrBudgetExceeded) {
 				result.StopReason = StopBudgetExceeded
@@ -308,24 +337,32 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		}
 		a.hooks.PostCompact(ctx, rc, len(history), len(msgs))
 
-		if a.cfg.persistCompaction && sessionID != "" && len(msgs) < len(history) {
+		if compacted {
+			// Always update working history so subsequent turns in this run
+			// append onto the compacted prefix rather than re-compacting every turn.
 			history = slices.Clone(msgs)
-			if err := a.cfg.store.Replace(context.WithoutCancel(ctx), sessionID, history); err != nil {
-				return result, fmt.Errorf("agent: persist compaction: %w", err)
+			promptState.resetAfterCompaction()
+			if a.cfg.persistCompaction && sessionID != "" {
+				if err := a.cfg.store.Replace(context.WithoutCancel(ctx), sessionID, history); err != nil {
+					return result, fmt.Errorf("agent: persist compaction: %w", err)
+				}
+				pending = nil
 			}
-			pending = nil
 		}
 
-		if reminders := rc.ConsumeContext(); len(reminders) > 0 {
-			var b strings.Builder
-			b.WriteString("<system-reminder>\n")
-			for _, r := range reminders {
-				b.WriteString(r)
-				b.WriteString("\n")
-			}
-			b.WriteString("</system-reminder>")
-			msgs = append(slices.Clone(msgs), UserText(b.String()))
+		reminderMsg, hasReminder, remErr := collectTailReminders(ctx, rc, promptState, a.contextSources)
+		if remErr != nil {
+			return result, remErr
 		}
+		if hasReminder {
+			// Persist tail reminders durably into history & pending so Turn k+1
+			// remains a strict append-extension of Turn k's KV prefix.
+			history = append(history, reminderMsg)
+			pending = append(pending, reminderMsg)
+			result.Messages = append(result.Messages, reminderMsg)
+			msgs = append(slices.Clone(msgs), reminderMsg)
+		}
+
 		respFmt := a.cfg.responseFormat
 		if rcfg.responseFormat != nil {
 			respFmt = rcfg.responseFormat
@@ -342,9 +379,9 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		}
 		req := &Request{
 			Model:           model,
-			System:          a.system,
-			Messages:        msgs,
-			Tools:           specs,
+			System:          effectiveSystem,
+			Messages:        CloneMessages(msgs),
+			Tools:           cloneToolSpecs(specs),
 			MaxTokens:       a.cfg.maxTokens,
 			Temperature:     a.cfg.temperature,
 			ReasoningEffort: reasoningEffort,
@@ -359,6 +396,7 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		if err := a.hooks.BeforeModel(ctx, rc, req); err != nil {
 			return result, err
 		}
+		pTracker.check(ctx, rc, req, compacted, a.cfg.prefixStabilityCB)
 		limit, modelRes := rb.reserveModelCall(estimateRequestTokens(req))
 		if limit != "" {
 			result.StopReason = StopBudgetExceeded
@@ -494,7 +532,14 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			err = budgetError(limit)
 			break
 		}
-		toolMsgs, batchErr := a.runTools(ctx, rc, activeReg, msg.ToolCalls, emit)
+		// Attach the exact completed-turn prefix (before the open assistant
+		// tool-call message) so AsForkTool sub-agents can share the warm KV cache.
+		toolCtx := withForkSnapshot(ctx, &forkSnapshot{
+			model:   model,
+			system:  effectiveSystem,
+			history: CloneMessages(history[:len(history)-1]),
+		})
+		toolMsgs, batchErr := a.runTools(toolCtx, rc, activeReg, msg.ToolCalls, emit)
 		history = append(history, toolMsgs...)
 		pending = append(pending, toolMsgs...)
 		result.Messages = append(result.Messages, toolMsgs...)

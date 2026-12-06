@@ -449,12 +449,23 @@ func (p *Provider) buildInteractionsRequestBody(req *react.Request, stream bool)
 	// 3. Map tool call IDs to tool names
 	toolNamesByID := buildToolNamesByID(req.Messages)
 
-	// 4. Build input
+	// 4. Build input (leading RoleSystem messages were collected into
+	// system_instruction; mid-conversation RoleSystem messages stay in-place as
+	// <system-reminder> user turns to preserve prefix cache stability).
 	var nonSystem []react.Message
+	seenNonSystem := false
 	for _, m := range req.Messages {
-		if m.Role != react.RoleSystem {
-			nonSystem = append(nonSystem, m)
+		if m.Role == react.RoleSystem {
+			if !seenNonSystem {
+				continue
+			}
+			if text := strings.TrimSpace(m.Text()); text != "" {
+				nonSystem = append(nonSystem, react.UserText("<system-reminder>\n"+text+"\n</system-reminder>"))
+			}
+			continue
 		}
+		seenNonSystem = true
+		nonSystem = append(nonSystem, m)
 	}
 
 	_, hasPrevID := body["previous_interaction_id"]

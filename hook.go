@@ -17,9 +17,10 @@ type RunContext struct {
 	Turn      int
 	Depth     int // 0 for the top-level agent, +1 per sub-agent level
 
-	mu      sync.Mutex
-	values  map[string]any
-	context []string // pending additional context for the model (e.g. system reminders)
+	mu           sync.Mutex
+	values       map[string]any
+	context      []string             // pending additional context for the model (e.g. system reminders)
+	systemDeltas []systemSectionDelta // pending mid-session system section updates/retirements
 }
 
 // Set stores run-scoped state (concurrency-safe).
@@ -71,6 +72,51 @@ func (rc *RunContext) ConsumeContext() []string {
 	c := rc.context
 	rc.context = nil
 	return c
+}
+
+// SetSystemSection queues a mid-session update to a named system prompt section.
+// Rather than rewriting Request.System at token 0 (which invalidates the KV
+// prefix cache), the update is diff-gated by SHA-256 digest and emitted as a
+// durable in-history <system-update> reminder at the conversation tail only when
+// the section's content changed.
+func (rc *RunContext) SetSystemSection(name, content string) {
+	name = strings.TrimSpace(name)
+	content = strings.TrimSpace(content)
+	if name == "" || content == "" {
+		return
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.systemDeltas = append(rc.systemDeltas, systemSectionDelta{
+		name:    name,
+		content: content,
+	})
+}
+
+// RetireSystemSection queues mid-session retirement of a previously committed
+// named system prompt section without rewriting Request.System at token 0.
+func (rc *RunContext) RetireSystemSection(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	rc.systemDeltas = append(rc.systemDeltas, systemSectionDelta{
+		name:   name,
+		retire: true,
+	})
+}
+
+func (rc *RunContext) consumeSystemDeltas() []systemSectionDelta {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if len(rc.systemDeltas) == 0 {
+		return nil
+	}
+	d := rc.systemDeltas
+	rc.systemDeltas = nil
+	return d
 }
 
 type rcKey struct{}

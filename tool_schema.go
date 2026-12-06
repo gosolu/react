@@ -8,6 +8,25 @@ import (
 	"time"
 )
 
+// canonicalizeJSON returns a compact, deterministically key-ordered copy of raw
+// JSON so tool schemas serialize identically across providers and runs regardless
+// of how raw JSON was originally formatted. Invalid or empty input is returned
+// as a copied slice untouched so callers can still run validation on it.
+func canonicalizeJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return nil
+	}
+	var v any
+	if err := json.Unmarshal(raw, &v); err != nil {
+		return append(json.RawMessage(nil), raw...)
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return append(json.RawMessage(nil), raw...)
+	}
+	return json.RawMessage(b)
+}
+
 // SchemaFor returns the JSON Schema for T.
 //
 // Supported struct tags:

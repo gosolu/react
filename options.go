@@ -11,35 +11,40 @@ import (
 type Option func(*config)
 
 type config struct {
-	name              string
-	provider          Provider
-	model             string
-	system            string
-	tools             []Tool
-	middleware        []ToolMiddleware
-	skillSources      []SkillSource
-	plugins           []Plugin
-	pluginConfig      map[string]any
-	hooks             HookChain
-	store             Store
-	ctxManager        ContextManager
-	contextBudget     int
-	policy            PermissionPolicy
-	approver          PermissionApprover
-	maxTurns          int
-	maxParallel       int
-	toolTimeout       time.Duration
-	modelTimeout      time.Duration
-	budget            BudgetLimits
-	maxTokens         int
-	temperature       *float64
-	reasoningEffort   ReasoningEffort
-	maxDepth          int
-	strictSkills      bool
-	maxToolOutput     int
-	persistCompaction bool
-	responseFormat    *ResponseFormat
-	extra             map[string]any
+	name                string
+	provider            Provider
+	model               string
+	system              string
+	promptSections      []PromptSection
+	contextSources      []ContextSource
+	dynamicSkillCatalog bool
+	toolOrder           []string
+	prefixStabilityCB   PrefixStabilityCallback
+	tools               []Tool
+	middleware          []ToolMiddleware
+	skillSources        []SkillSource
+	plugins             []Plugin
+	pluginConfig        map[string]any
+	hooks               HookChain
+	store               Store
+	ctxManager          ContextManager
+	contextBudget       int
+	policy              PermissionPolicy
+	approver            PermissionApprover
+	maxTurns            int
+	maxParallel         int
+	toolTimeout         time.Duration
+	modelTimeout        time.Duration
+	budget              BudgetLimits
+	maxTokens           int
+	temperature         *float64
+	reasoningEffort     ReasoningEffort
+	maxDepth            int
+	strictSkills        bool
+	maxToolOutput       int
+	persistCompaction   bool
+	responseFormat      *ResponseFormat
+	extra               map[string]any
 }
 
 // WithName sets the agent name (shown in events; default "agent").
@@ -51,8 +56,43 @@ func WithProvider(p Provider) Option { return func(c *config) { c.provider = p }
 // WithModel sets the model identifier.
 func WithModel(m string) Option { return func(c *config) { c.model = m } }
 
-// WithSystemPrompt sets the base system prompt.
+// WithSystemPrompt sets the base system prompt (at PromptOrderBase).
 func WithSystemPrompt(s string) Option { return func(c *config) { c.system = s } }
+
+// WithPromptSections registers named, ranked static system prompt sections.
+// Sections are assembled in ascending Order (globally static first,
+// workspace-local last) with ties broken deterministically by Name.
+func WithPromptSections(sections ...PromptSection) Option {
+	return func(c *config) { c.promptSections = append(c.promptSections, sections...) }
+}
+
+// WithContextSources registers diff-gated dynamic runtime context sources
+// delivered as durable tail <system-reminder> messages rather than in the
+// cached system prompt.
+func WithContextSources(sources ...ContextSource) Option {
+	return func(c *config) { c.contextSources = append(c.contextSources, sources...) }
+}
+
+// WithDynamicSkillCatalog moves the loaded skills summary catalog out of
+// Request.System into a SHA-256 digest-gated tail ContextSource so the base
+// system prompt stays shareable across workspaces with different skills.
+func WithDynamicSkillCatalog() Option {
+	return func(c *config) { c.dynamicSkillCatalog = true }
+}
+
+// WithToolOrder sets an explicit leading order for registered base tools in
+// Request.Tools. Any unlisted tools follow sorted deterministically by UTF-8
+// byte order.
+func WithToolOrder(names ...string) Option {
+	return func(c *config) { c.toolOrder = append(c.toolOrder, names...) }
+}
+
+// WithPrefixStabilityCallback registers a callback invoked whenever consecutive
+// turns in a run break prompt prefix continuity without compaction (e.g. a
+// BeforeModel hook mutating Request.System or earlier messages).
+func WithPrefixStabilityCallback(fn PrefixStabilityCallback) Option {
+	return func(c *config) { c.prefixStabilityCB = fn }
+}
 
 // WithTools registers tools.
 func WithTools(ts ...Tool) Option { return func(c *config) { c.tools = append(c.tools, ts...) } }
@@ -199,6 +239,11 @@ type runConfig struct {
 	reasoningEffort ReasoningEffort
 	responseFormat  *ResponseFormat
 	extra           map[string]any
+
+	// Internal overrides used by AsForkTool to preserve the parent's exact
+	// system prompt prefix for KV cache reuse.
+	forkSystem   *string
+	forkIdentity string
 }
 
 // WithInputParts appends extra content (e.g. images) to the user message.

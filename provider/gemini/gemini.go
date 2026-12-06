@@ -94,10 +94,14 @@ func collectSystemInstruction(req *react.Request) string {
 	if req.System != "" {
 		parts = append(parts, req.System)
 	}
+	// Only collect leading system messages into system_instruction; later
+	// mid-conversation system messages are converted in-place to user reminders
+	// so Gemini's implicit prefix cache is not invalidated from token 0.
 	for _, m := range req.Messages {
-		if m.Role == react.RoleSystem {
-			parts = append(parts, m.Text())
+		if m.Role != react.RoleSystem {
+			break
 		}
+		parts = append(parts, m.Text())
 	}
 	return strings.Join(parts, "\n\n")
 }

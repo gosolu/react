@@ -22,19 +22,52 @@ const DefaultBaseURL = "https://api.anthropic.com/v1"
 // DefaultVersion is the Anthropic API version.
 const DefaultVersion = "2023-06-01"
 
+// Option configures optional Anthropic-specific behavior.
+type Option func(*options)
+
+type options struct {
+	promptCache bool
+	cacheTTL    string
+}
+
+// WithPromptCache enables Anthropic prompt caching by attaching ephemeral
+// cache_control breakpoints to the tool catalog, system prompt, and trailing
+// conversation message.
+func WithPromptCache() Option {
+	return func(o *options) {
+		o.promptCache = true
+	}
+}
+
+// WithCacheTTL enables Anthropic prompt caching with an explicit TTL
+// (for example "5m" or "1h").
+func WithCacheTTL(ttl string) Option {
+	return func(o *options) {
+		o.promptCache = true
+		o.cacheTTL = strings.TrimSpace(ttl)
+	}
+}
+
 // Provider implements react.Provider for the Anthropic Messages API.
 type Provider struct {
-	cfg provider.Config
+	cfg  provider.Config
+	opts options
 }
 
 // New creates a new Anthropic provider.
-func New(cfg provider.Config) *Provider {
+func New(cfg provider.Config, opts ...Option) *Provider {
 	if cfg.BaseURL == "" {
 		cfg.BaseURL = DefaultBaseURL
 	}
 	cfg.BaseURL = strings.TrimRight(cfg.BaseURL, "/")
 	cfg.Headers = maps.Clone(cfg.Headers)
-	return &Provider{cfg: cfg}
+	var o options
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&o)
+		}
+	}
+	return &Provider{cfg: cfg, opts: o}
 }
 
 // Name implements react.Provider.
@@ -312,14 +345,27 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 	}
 
 	var messages []map[string]any
+	seenNonSystem := false
 	for _, m := range req.Messages {
 		switch m.Role {
 		case react.RoleSystem:
-			systemParts = append(systemParts, m.Text())
+			text := m.Text()
+			if !seenNonSystem {
+				// Leading system messages belong in the top-level system prompt.
+				systemParts = append(systemParts, text)
+			} else if strings.TrimSpace(text) != "" {
+				// Convert mid-conversation system messages in-place so the
+				// top-level system prompt at token 0 is never mutated.
+				messages = appendAnthropicMessage(messages, "user", []map[string]any{
+					{"type": "text", "text": "<system-reminder>\n" + strings.TrimSpace(text) + "\n</system-reminder>"},
+				})
+			}
 		case react.RoleUser:
+			seenNonSystem = true
 			blocks := buildAnthropicContentBlocks(m.Content)
 			messages = appendAnthropicMessage(messages, "user", blocks)
 		case react.RoleAssistant:
+			seenNonSystem = true
 			var content []map[string]any
 			if m.Reasoning != "" && m.ReasoningSignature != "" {
 				content = append(content, map[string]any{
@@ -355,6 +401,7 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 			}
 			messages = appendAnthropicMessage(messages, "assistant", content)
 		case react.RoleTool:
+			seenNonSystem = true
 			// In Anthropic, tool results go into a "user" turn with type="tool_result"
 			var resBody any = m.Text()
 			if provider.HasImageParts(m.Content) {
@@ -371,7 +418,21 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 	}
 
 	if len(systemParts) > 0 && body["system"] == nil {
-		body["system"] = strings.Join(systemParts, "\n\n")
+		joined := strings.Join(systemParts, "\n\n")
+		if p.opts.promptCache {
+			body["system"] = []map[string]any{
+				{
+					"type":          "text",
+					"text":          joined,
+					"cache_control": p.cacheControl(),
+				},
+			}
+		} else {
+			body["system"] = joined
+		}
+	}
+	if p.opts.promptCache {
+		markAnthropicMessageCacheBreakpoint(messages, p.cacheControl())
 	}
 	body["messages"] = messages
 
@@ -385,6 +446,9 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 				"description":  t.Description,
 				"input_schema": schema,
 			})
+		}
+		if p.opts.promptCache && len(tools) > 0 {
+			tools[len(tools)-1]["cache_control"] = p.cacheControl()
 		}
 		body["tools"] = tools
 
@@ -406,6 +470,34 @@ func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]
 	}
 
 	return body
+}
+
+func (p *Provider) cacheControl() map[string]any {
+	cc := map[string]any{"type": "ephemeral"}
+	if p.opts.cacheTTL != "" {
+		cc["ttl"] = p.opts.cacheTTL
+	}
+	return cc
+}
+
+// markAnthropicMessageCacheBreakpoint attaches cache_control to the latest
+// cacheable content block in messages (skipping thinking blocks, which
+// Anthropic does not allow cache_control on).
+func markAnthropicMessageCacheBreakpoint(messages []map[string]any, cc map[string]any) {
+	for i := len(messages) - 1; i >= 0; i-- {
+		blocks, ok := messages[i]["content"].([]map[string]any)
+		if !ok {
+			continue
+		}
+		for j := len(blocks) - 1; j >= 0; j-- {
+			typ, _ := blocks[j]["type"].(string)
+			if typ == "thinking" || typ == "redacted_thinking" {
+				continue
+			}
+			blocks[j]["cache_control"] = cc
+			return
+		}
+	}
 }
 
 func appendAnthropicMessage(messages []map[string]any, role string, blocks []map[string]any) []map[string]any {
