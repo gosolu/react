@@ -15,8 +15,6 @@ const (
 	ReadFileToolName = "read_skill_file"
 )
 
-const maxSkillFileBytes = 256 * 1024
-
 type activateIn struct {
 	Name string `json:"name" desc:"Name of the skill to activate"`
 }

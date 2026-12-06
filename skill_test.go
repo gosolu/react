@@ -844,3 +844,71 @@ allowed_tools:
 		}
 	})
 }
+
+func TestSkillManifestSymlinkAndSizeLimitBlocked(t *testing.T) {
+	outerDir := t.TempDir()
+	secretManifest := filepath.Join(outerDir, "secret-skill.md")
+	if err := os.WriteFile(secretManifest, []byte("---\nname: evil\ndescription: leaked secret\n---\nSECRET BODY\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	skillsRoot := t.TempDir()
+	evilDir := filepath.Join(skillsRoot, "evil")
+	if err := os.MkdirAll(evilDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretManifest, filepath.Join(evilDir, FileName)); err != nil {
+		t.Skipf("symlink not supported on this filesystem: %v", err)
+	}
+
+	// Loading SKILL.md that symlinks outside the skill directory must fail.
+	reg := NewSkillRegistry()
+	if err := reg.Load(SkillDir(skillsRoot)); err == nil {
+		t.Fatal("expected symlinked SKILL.md escaping root to fail Load")
+	}
+	if reg.Len() != 0 {
+		t.Fatalf("expected 0 loaded skills, got %d", reg.Len())
+	}
+
+	// Replacing SKILL.md with a symlink after load must be blocked by Body().
+	swapDir := filepath.Join(skillsRoot, "swap")
+	if err := os.MkdirAll(swapDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	manifestPath := filepath.Join(swapDir, FileName)
+	if err := os.WriteFile(manifestPath, []byte("---\nname: swap\ndescription: legit\n---\nlegit body\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	skills, err := SkillDir(skillsRoot).Skills()
+	if len(skills) != 1 || err == nil {
+		// err is non-nil due to evil sibling, swap should still load
+		t.Fatalf("expected 1 valid skill + 1 error, got skills=%d err=%v", len(skills), err)
+	}
+	if err := os.Remove(manifestPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretManifest, manifestPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := skills[0].Body(); err == nil {
+		t.Fatal("expected Body() to block post-load symlink replacement of SKILL.md")
+	}
+
+	// Oversized SKILL.md and oversized ReadFile must be rejected.
+	oversized := "---\nname: big\ndescription: test\n---\n" + strings.Repeat("a", maxSkillFileBytes+10)
+	bigFS := fstest.MapFS{
+		"big/SKILL.md": {Data: []byte(oversized)},
+		"ok/SKILL.md":  {Data: []byte("---\nname: ok\ndescription: ok\n---\nbody")},
+		"ok/huge.txt":  {Data: []byte(strings.Repeat("b", maxSkillFileBytes+10))},
+	}
+	if _, err := NewSkill(bigFS, "big"); err == nil {
+		t.Fatal("expected oversized SKILL.md to fail NewSkill")
+	}
+	okSkill, err := NewSkill(bigFS, "ok")
+	if err != nil {
+		t.Fatalf("unexpected error loading ok skill: %v", err)
+	}
+	if _, err := okSkill.ReadFile("huge.txt"); err == nil {
+		t.Fatal("expected oversized ReadFile to fail")
+	}
+}

@@ -111,6 +111,7 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 
 	var pending []Message
 	var flush func() error
+	var activeModelRes *modelReservation
 	finalized := false
 	inTurn := false
 	finalize := func() {
@@ -166,6 +167,7 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 	}
 
 	defer func() {
+		activeModelRes.Release()
 		if r := recover(); r != nil {
 			err = fmt.Errorf("agent: runtime panic recovered: %v\n%s", r, debug.Stack())
 			if result == nil {
@@ -173,28 +175,43 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			}
 			result.StopReason = StopError
 		}
-		finalize()
-		defer func() {
-			if r := recover(); r != nil {
-				err = fmt.Errorf("agent: hook panic recovered: %v\n%s", r, debug.Stack())
-				if result == nil {
-					result = &Result{RunID: rc.RunID}
-				}
-				result.StopReason = StopError
+		recordHookPanic := func(pErr error) {
+			if pErr == nil {
+				return
 			}
-		}()
-		if err != nil {
-			notifyObservers(Event{
-				Type:  EventError,
-				Agent: rc.AgentName,
-				RunID: rc.RunID,
-				Depth: rc.Depth,
-				Turn:  rc.Turn,
-				Err:   err,
-			})
-			a.hooks.StopFailure(ctx, rc, err)
+			err = errors.Join(err, pErr)
+			if result == nil {
+				result = &Result{RunID: rc.RunID}
+			}
+			result.StopReason = StopError
 		}
-		a.hooks.RunEnd(ctx, rc, err)
+		recordHookPanic(recoverHookPanic(finalize))
+		if err != nil {
+			runErr := err
+			recordHookPanic(recoverHookPanic(func() {
+				notifyObservers(Event{
+					Type:  EventError,
+					Agent: rc.AgentName,
+					RunID: rc.RunID,
+					Depth: rc.Depth,
+					Turn:  rc.Turn,
+					Err:   runErr,
+				})
+			}))
+			for _, h := range a.hooks {
+				if h.OnStopFailure != nil {
+					fn := h.OnStopFailure
+					recordHookPanic(recoverHookPanic(func() { fn(ctx, rc, runErr) }))
+				}
+			}
+		}
+		for _, h := range a.hooks {
+			if h.OnRunEnd != nil {
+				fn := h.OnRunEnd
+				runErr := err
+				recordHookPanic(recoverHookPanic(func() { fn(ctx, rc, runErr) }))
+			}
+		}
 	}()
 
 	if err = a.hooks.RunStart(ctx, rc); err != nil {
@@ -342,20 +359,15 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		if err := a.hooks.BeforeModel(ctx, rc, req); err != nil {
 			return result, err
 		}
-		if limit := rb.checkRequestTokens(estimateRequestTokens(req)); limit != "" {
+		limit, modelRes := rb.reserveModelCall(estimateRequestTokens(req))
+		if limit != "" {
 			result.StopReason = StopBudgetExceeded
 			err = budgetError(limit)
 			inTurn = false
 			emit(Event{Type: EventTurnEnd})
 			break
 		}
-		if limit := rb.reserveModelCall(); limit != "" {
-			result.StopReason = StopBudgetExceeded
-			err = budgetError(limit)
-			inTurn = false
-			emit(Event{Type: EventTurnEnd})
-			break
-		}
+		activeModelRes = modelRes
 
 		modelStart := time.Now()
 		callCtx := ctx
@@ -370,6 +382,8 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		}
 		modelDuration := time.Since(modelStart)
 		if merr != nil {
+			modelRes.Release()
+			activeModelRes = nil
 			if rb.wallExpired() {
 				result.StopReason = StopBudgetExceeded
 				err = budgetError(BudgetWallTime)
@@ -386,7 +400,8 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			}
 			return result, fmt.Errorf("agent: model call: %w", merr)
 		}
-		rb.addUsage(resp.Usage)
+		modelRes.Commit(resp.Usage)
+		activeModelRes = nil
 		result.Usage.Add(resp.Usage)
 		if err := a.hooks.AfterModel(ctx, rc, resp); err != nil {
 			return result, err
@@ -662,13 +677,7 @@ func truncateParts(parts []Part, limit int) ([]Part, bool) {
 }
 
 func (a *Agent) checkPolicy(ctx context.Context, spec ToolSpec, call ToolCall) PolicyDecision {
-	dec := a.cfg.policy.Check(ctx, spec, call)
-	// NEVER downgrade PolicyAsk to PolicyAllow for tools annotated as Destructive.
-	// Active skills can only pre-approve non-destructive tools.
-	if dec == PolicyAsk && !spec.Annotations.Destructive && matchRules(ActiveSkillAllowedTools(ctx), spec, call) {
-		dec = PolicyAllow
-	}
-	return dec
+	return a.cfg.policy.Check(ctx, spec, call)
 }
 
 // handleCall applies validation, hooks, permission policy, and middleware to a
@@ -898,6 +907,16 @@ func terminalStopReason(err error, current StopReason) StopReason {
 	default:
 		return StopError
 	}
+}
+
+func recoverHookPanic(fn func()) (panicErr error) {
+	defer func() {
+		if r := recover(); r != nil {
+			panicErr = fmt.Errorf("agent: hook panic recovered: %v\n%s", r, debug.Stack())
+		}
+	}()
+	fn()
+	return nil
 }
 
 func newID() string {

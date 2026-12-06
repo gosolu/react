@@ -15,20 +15,23 @@ type SSEEvent struct {
 	Data  string
 }
 
+const maxSSEEventBytes = 16 * 1024 * 1024
+
 // ReadSSE parses a text/event-stream body.
 func ReadSSE(r io.Reader) iter.Seq2[SSEEvent, error] {
 	return func(yield func(SSEEvent, error) bool) {
 		sc := bufio.NewScanner(r)
-		sc.Buffer(make([]byte, 64*1024), 16*1024*1024)
+		sc.Buffer(make([]byte, 64*1024), maxSSEEventBytes)
 		var ev SSEEvent
 		var data []string
+		var eventBytes int
 		flush := func() bool {
 			if len(data) == 0 && ev.Event == "" {
 				return true
 			}
 			ev.Data = strings.Join(data, "\n")
 			ok := yield(ev, nil)
-			ev, data = SSEEvent{}, nil
+			ev, data, eventBytes = SSEEvent{}, nil, 0
 			return ok
 		}
 		for sc.Scan() {
@@ -48,6 +51,11 @@ func ReadSSE(r io.Reader) iter.Seq2[SSEEvent, error] {
 			case "event":
 				ev.Event = value
 			case "data":
+				eventBytes += len(value) + 1
+				if eventBytes > maxSSEEventBytes {
+					yield(SSEEvent{}, fmt.Errorf("sse: event exceeds %d bytes", maxSSEEventBytes))
+					return
+				}
 				data = append(data, value)
 			}
 		}
@@ -66,15 +74,11 @@ func CheckSSEError(sse SSEEvent, prefix string) error {
 		return nil
 	}
 	var payload struct {
-		Type  string `json:"type"`
-		Error *struct {
-			Message string `json:"message"`
-			Type    string `json:"type"`
-			Code    any    `json:"code"`
-		} `json:"error"`
+		Type   string          `json:"type"`
+		Error  json.RawMessage `json:"error"`
 		Errors []struct {
 			Message string `json:"message"`
-			Code    string `json:"code"`
+			Code    any    `json:"code"`
 		} `json:"errors"`
 		Response *struct {
 			Error *struct {
@@ -84,18 +88,29 @@ func CheckSSEError(sse SSEEvent, prefix string) error {
 		} `json:"response"`
 	}
 	if json.Unmarshal([]byte(sse.Data), &payload) == nil {
-		if e := payload.Error; e != nil && e.Message != "" {
-			if e.Type != "" {
-				return fmt.Errorf("%s: %s (%s)", prefix, e.Message, e.Type)
+		if len(payload.Error) > 0 {
+			var errStr string
+			if json.Unmarshal(payload.Error, &errStr) == nil && errStr != "" {
+				return fmt.Errorf("%s: %s", prefix, errStr)
 			}
-			if e.Code != nil && e.Code != "" && e.Code != float64(0) {
-				return fmt.Errorf("%s: %s (code %v)", prefix, e.Message, e.Code)
+			var errObj struct {
+				Message string `json:"message"`
+				Type    string `json:"type"`
+				Code    any    `json:"code"`
 			}
-			return fmt.Errorf("%s: %s", prefix, e.Message)
+			if json.Unmarshal(payload.Error, &errObj) == nil && errObj.Message != "" {
+				if errObj.Type != "" {
+					return fmt.Errorf("%s: %s (%s)", prefix, errObj.Message, errObj.Type)
+				}
+				if errObj.Code != nil && errObj.Code != "" && errObj.Code != float64(0) {
+					return fmt.Errorf("%s: %s (code %v)", prefix, errObj.Message, errObj.Code)
+				}
+				return fmt.Errorf("%s: %s", prefix, errObj.Message)
+			}
 		}
 		if len(payload.Errors) > 0 && payload.Errors[0].Message != "" {
-			if c := payload.Errors[0].Code; c != "" {
-				return fmt.Errorf("%s: %s (code %s)", prefix, payload.Errors[0].Message, c)
+			if c := payload.Errors[0].Code; c != nil && c != "" && c != float64(0) {
+				return fmt.Errorf("%s: %s (code %v)", prefix, payload.Errors[0].Message, c)
 			}
 			return fmt.Errorf("%s: %s", prefix, payload.Errors[0].Message)
 		}

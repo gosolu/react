@@ -837,3 +837,69 @@ func TestAnthropicEdgeCasesAndHeaderCloning(t *testing.T) {
 		t.Fatal("unexpected mapStopReason")
 	}
 }
+
+func TestAnthropicHardeningErrorsAndHeaders(t *testing.T) {
+	// Canonical header override via mixed case
+	p := New(provider.Config{
+		APIKey:  "default-key",
+		Headers: map[string]string{"Anthropic-Version": "2024-01-01", "X-Api-Key": "override-key"},
+	})
+	h := p.headers()
+	if h["Anthropic-Version"] != "2024-01-01" || h["X-Api-Key"] != "override-key" || len(h) != 3 {
+		t.Fatalf("expected deterministic canonical override, got %+v", h)
+	}
+
+	// HTTP 200 error payload in Generate must return an error
+	p200Err := New(provider.Config{
+		Client: &stubClient{
+			postFunc: func(context.Context, string, map[string]string, io.Reader) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader(`{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`)), nil
+			},
+		},
+	})
+	if _, err := p200Err.Generate(context.Background(), &react.Request{Model: "claude"}); err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("expected HTTP 200 error payload to fail Generate, got %v", err)
+	}
+
+	// Invalid JSON in Stream must surface an error instead of being silently dropped
+	pBadStream := New(provider.Config{
+		Client: &stubClient{
+			streamFunc: func(context.Context, string, map[string]string, io.Reader) iter.Seq2[provider.SSEEvent, error] {
+				return func(yield func(provider.SSEEvent, error) bool) {
+					yield(provider.SSEEvent{Event: "content_block_delta", Data: `{not-json`}, nil)
+				}
+			},
+		},
+	})
+	var streamErr error
+	for _, err := range pBadStream.Stream(context.Background(), &react.Request{Model: "claude"}) {
+		if err != nil {
+			streamErr = err
+		}
+	}
+	if streamErr == nil || !strings.Contains(streamErr.Error(), "invalid json") {
+		t.Fatalf("expected invalid json stream error, got %v", streamErr)
+	}
+
+	// Canceled context must propagate context.Canceled
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	pCancel := New(provider.Config{
+		Client: &stubClient{
+			streamFunc: func(context.Context, string, map[string]string, io.Reader) iter.Seq2[provider.SSEEvent, error] {
+				return func(yield func(provider.SSEEvent, error) bool) {
+					yield(provider.SSEEvent{}, context.Canceled)
+				}
+			},
+		},
+	})
+	var cancelErr error
+	for _, err := range pCancel.Stream(cctx, &react.Request{Model: "claude"}) {
+		if err != nil {
+			cancelErr = err
+		}
+	}
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", cancelErr)
+	}
+}

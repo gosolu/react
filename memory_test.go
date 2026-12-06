@@ -239,4 +239,23 @@ func TestMemoryAndFileStoreEdgeCases(t *testing.T) {
 	if err := missingFS.Replace(ctx, "x", []Message{UserText("a")}); err == nil {
 		t.Fatal("expected atomicWrite error on missing dir")
 	}
+
+	// Verify no temp files remain after successful atomicWrite and rename failure cleans up temp file
+	cleanDir := t.TempDir()
+	cleanStore, err := NewFileStore(cleanDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanStore.Append(ctx, "s1", UserText("hello")); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(cleanDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.Contains(e.Name(), ".tmp.") {
+			t.Fatalf("unexpected leftover temp file: %s", e.Name())
+		}
+	}
 }

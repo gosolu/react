@@ -33,31 +33,48 @@ func (a *Agent) Stream(ctx context.Context, sessionID, input string, opts ...Run
 		rcfg := newRunConfig(opts)
 
 		ch := make(chan Event)
+		done := make(chan struct{})
 		var (
-			runRes *Result
-			runErr error
+			chMu     sync.RWMutex
+			chClosed bool
+			runRes   *Result
+			runErr   error
 		)
+		closeStream := func() {
+			close(done)
+			chMu.Lock()
+			if !chClosed {
+				chClosed = true
+				close(ch)
+			}
+			chMu.Unlock()
+		}
+		sendEvent := func(ev Event) bool {
+			chMu.RLock()
+			defer chMu.RUnlock()
+			if chClosed || ctx.Err() != nil {
+				return false
+			}
+			select {
+			case ch <- ev:
+				return ctx.Err() == nil
+			case <-done:
+				return false
+			case <-ctx.Done():
+				return false
+			}
+		}
 		var wg sync.WaitGroup
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			defer close(ch)
+			defer closeStream()
 			defer func() {
 				if r := recover(); r != nil {
 					runErr = fmt.Errorf("agent: stream panic recovered: %v\n%s", r, debug.Stack())
 				}
 			}()
-			runRes, runErr = a.execute(ctx, sessionID, input, rcfg, true, func(ev Event) bool {
-				if ctx.Err() != nil {
-					return false
-				}
-				select {
-				case ch <- ev:
-					return ctx.Err() == nil
-				case <-ctx.Done():
-					return false
-				}
-			})
+			runRes, runErr = a.execute(ctx, sessionID, input, rcfg, true, sendEvent)
 		}()
 
 		for ev := range ch {

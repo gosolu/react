@@ -1045,3 +1045,67 @@ func TestGeminiInteractionsGenerateBuildAndStreamEdgeCases(t *testing.T) {
 		}
 	}
 }
+
+func TestGeminiInteractionsHardening(t *testing.T) {
+	// Generate returns error on status=="failed" and decodes numeric errors[].code
+	pFail := New(provider.Config{
+		Client: &stubGeminiClient{
+			postFunc: func(context.Context, string, map[string]string, io.Reader) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader(`{"status":"failed"}`)), nil
+			},
+		},
+	})
+	if _, err := pFail.Generate(context.Background(), &react.Request{Messages: []react.Message{react.UserText("hi")}}); err == nil || !strings.Contains(err.Error(), "failed") {
+		t.Fatalf("expected failed status error in Generate, got %v", err)
+	}
+
+	pNumCode := New(provider.Config{
+		Client: &stubGeminiClient{
+			postFunc: func(context.Context, string, map[string]string, io.Reader) (io.ReadCloser, error) {
+				return io.NopCloser(strings.NewReader(`{"errors":[{"code":429,"message":"quota"}]}`)), nil
+			},
+		},
+	})
+	if _, err := pNumCode.Generate(context.Background(), &react.Request{Messages: []react.Message{react.UserText("hi")}}); err == nil || !strings.Contains(err.Error(), "quota") || !strings.Contains(err.Error(), "429") {
+		t.Fatalf("expected numeric error code in Generate, got %v", err)
+	}
+
+	// Stream: parallel tool-call index routing + usage emitted on interaction.requires_action
+	events := []provider.SSEEvent{
+		{Event: "step.start", Data: `{"index":1,"step":{"type":"function_call","id":"call_a","name":"fn_a"}}`},
+		{Event: "step.start", Data: `{"index":2,"step":{"type":"function_call","id":"call_b","name":"fn_b"}}`},
+		{Event: "step.delta", Data: `{"index":1,"delta":{"type":"arguments_delta","partial_arguments":"{\"k\":\"a\"}"}}`},
+		{Event: "step.delta", Data: `{"index":2,"delta":{"type":"arguments_delta","partial_arguments":"{\"k\":\"b\"}"}}`},
+		{Event: "interaction.requires_action", Data: `{"usage":{"total_input_tokens":20,"total_output_tokens":7}}`},
+	}
+	pStream := New(provider.Config{
+		Client: &stubGeminiClient{
+			streamFunc: func(context.Context, string, map[string]string, io.Reader) iter.Seq2[provider.SSEEvent, error] {
+				return func(yield func(provider.SSEEvent, error) bool) {
+					for _, e := range events {
+						if !yield(e, nil) {
+							return
+						}
+					}
+				}
+			},
+		},
+	})
+	var acc react.Accumulator
+	for ev, err := range pStream.Stream(context.Background(), &react.Request{Messages: []react.Message{react.UserText("hi")}}) {
+		if err != nil {
+			t.Fatalf("unexpected stream err: %v", err)
+		}
+		acc.Add(ev)
+	}
+	resp := acc.Response()
+	if len(resp.Message.ToolCalls) != 2 {
+		t.Fatalf("expected 2 tool calls, got %d", len(resp.Message.ToolCalls))
+	}
+	if string(resp.Message.ToolCalls[0].Arguments) != `{"k":"a"}` || string(resp.Message.ToolCalls[1].Arguments) != `{"k":"b"}` {
+		t.Fatalf("parallel tool call deltas misrouted: %+v", resp.Message.ToolCalls)
+	}
+	if resp.Usage.InputTokens != 20 || resp.Usage.OutputTokens != 7 {
+		t.Fatalf("expected usage from interaction.requires_action, got %+v", resp.Usage)
+	}
+}

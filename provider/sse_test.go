@@ -55,4 +55,11 @@ func TestReadSSEAndCheckSSEErrorEdgeCases(t *testing.T) {
 	if err := CheckSSEError(SSEEvent{Event: "error", Data: `{"type":"error","detail":"oops"}`}, "p"); err == nil || !strings.Contains(err.Error(), "oops") {
 		t.Fatalf("unexpected type=error: %v", err)
 	}
+	// CheckSSEError: numeric code in errors[] and string-valued error
+	if err := CheckSSEError(SSEEvent{Data: `{"errors":[{"code":429,"message":"rate limited"}]}`}, "p"); err == nil || !strings.Contains(err.Error(), "rate limited") || !strings.Contains(err.Error(), "429") {
+		t.Fatalf("expected numeric errors[].code detection, got %v", err)
+	}
+	if err := CheckSSEError(SSEEvent{Data: `{"error":"string failure"}`}, "p"); err == nil || !strings.Contains(err.Error(), "string failure") {
+		t.Fatalf("expected string error detection, got %v", err)
+	}
 }

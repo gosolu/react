@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -284,7 +285,7 @@ func mapResponsesStopReason(hasToolCalls bool, inc *ResponsesIncompleteDetails) 
 // ParseResponsesResponse decodes a JSON response body into a *react.Response.
 func ParseResponsesResponse(r io.Reader) (*react.Response, error) {
 	var env ResponsesResponseEnvelope
-	if err := json.NewDecoder(r).Decode(&env); err != nil {
+	if err := DecodeJSONBody(r, &env); err != nil {
 		return nil, fmt.Errorf("responses: decode response: %w", err)
 	}
 	if env.Error != nil && env.Error.Message != "" {
@@ -368,8 +369,12 @@ func StreamResponsesEvents(ctx context.Context, events iter.Seq2[SSEEvent, error
 
 		for sse, err := range events {
 			if err != nil {
-				if err != io.EOF && ctx.Err() == nil {
-					yield(react.StreamEvent{}, err)
+				if err != io.EOF {
+					if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
+						yield(react.StreamEvent{}, cerr)
+					} else {
+						yield(react.StreamEvent{}, err)
+					}
 				}
 				return
 			}
@@ -404,7 +409,7 @@ func StreamResponsesEvents(ctx context.Context, events iter.Seq2[SSEEvent, error
 			}
 
 			eventType := sse.Event
-			if eventType == "" {
+			if eventType == "" || eventType == "message" {
 				eventType = base.Type
 			}
 
@@ -496,8 +501,12 @@ func StreamResponsesEvents(ctx context.Context, events iter.Seq2[SSEEvent, error
 			}
 		}
 
-		if !finishedCleanly && ctx.Err() == nil {
-			yield(react.StreamEvent{}, io.ErrUnexpectedEOF)
+		if !finishedCleanly {
+			if cerr := ctx.Err(); cerr != nil {
+				yield(react.StreamEvent{}, cerr)
+			} else {
+				yield(react.StreamEvent{}, io.ErrUnexpectedEOF)
+			}
 		}
 	}
 }

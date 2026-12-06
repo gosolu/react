@@ -169,7 +169,7 @@ func TestContextWindowAndSummarizerEdgeCases(t *testing.T) {
 		t.Fatalf("expected MaxRequestTokens budget error, got %v", err)
 	}
 	_, rbCalls, _ := newRunBudget(context.Background(), BudgetLimits{MaxModelCalls: 1}, time.Now())
-	rbCalls.reserveModelCall()
+	_, _ = rbCalls.reserveModelCall(0)
 	if _, err := s.summarize(withRunBudget(context.Background(), rbCalls), msgs[:2]); !errors.Is(err, ErrBudgetExceeded) {
 		t.Fatalf("expected MaxModelCalls budget error, got %v", err)
 	}
@@ -201,5 +201,75 @@ func TestContextWindowAndSummarizerEdgeCases(t *testing.T) {
 	}, 5)
 	if !strings.Contains(rendered, "[tool bash error]") || !strings.Contains(rendered, "...[truncated]") {
 		t.Fatalf("unexpected Render output: %q", rendered)
+	}
+}
+
+func TestSinglePromptMultiTurnToolLoopCompaction(t *testing.T) {
+	// 1 user message followed by 4 tool-call + tool-result turns (~400+ tokens total).
+	msgs := []Message{
+		UserText("initial goal"),
+		{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "1", Name: "t", Arguments: []byte(`{}`)}}},
+		ToolResultMessage("1", "t", []Part{TextPart(long("a"))}, false),
+		{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "2", Name: "t", Arguments: []byte(`{}`)}}},
+		ToolResultMessage("2", "t", []Part{TextPart(long("b"))}, false),
+		{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "3", Name: "t", Arguments: []byte(`{}`)}}},
+		ToolResultMessage("3", "t", []Part{TextPart(long("c"))}, false),
+		{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "4", Name: "t", Arguments: []byte(`{}`)}}},
+		ToolResultMessage("4", "t", []Part{TextPart(long("d"))}, false),
+	}
+
+	// ContextWindow must trim intermediate tool units while preserving the initial user prompt and newest unit.
+	out, err := ContextWindow{}.Fit(context.Background(), "", msgs, 230)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(out) >= len(msgs) {
+		t.Fatalf("expected ContextWindow to trim single-prompt tool loop, got len=%d (orig %d)", len(out), len(msgs))
+	}
+	if out[0].Role != RoleUser || out[0].Text() != "initial goal" {
+		t.Fatalf("expected initial user prompt preserved, got %+v", out[0])
+	}
+	if out[len(out)-1].ToolCallID != "4" {
+		t.Fatalf("expected latest tool result preserved, got %+v", out[len(out)-1])
+	}
+	for i, m := range out {
+		if m.Role == RoleTool && (i == 0 || (out[i-1].Role != RoleTool && len(out[i-1].ToolCalls) == 0)) {
+			t.Fatalf("orphan tool result at index %d", i)
+		}
+	}
+
+	// ContextSummarizer must summarize intermediate tool units instead of falling back to no-op.
+	p := &testSummarizeProvider{text: "STEP_SUMMARY"}
+	s := &ContextSummarizer{Provider: p, Model: "m"}
+	sumOut, err := s.Fit(context.Background(), "", msgs, 230)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.calls != 1 {
+		t.Fatalf("expected summarizer to run once, got %d calls", p.calls)
+	}
+	if sumOut[0].Role != RoleUser || sumOut[0].Text() != "initial goal" {
+		t.Fatalf("expected initial user prompt at index 0, got %+v", sumOut[0])
+	}
+	if !strings.Contains(sumOut[1].Text(), "STEP_SUMMARY") {
+		t.Fatalf("expected summary message at index 1, got %+v", sumOut[1])
+	}
+	if sumOut[len(sumOut)-1].ToolCallID != "4" {
+		t.Fatalf("expected latest tool unit preserved, got %+v", sumOut[len(sumOut)-1])
+	}
+}
+
+func TestContextSummarizerDoesNotDiscardFreshSummary(t *testing.T) {
+	// Even when the summary + recent suffix slightly exceeds budget, the freshly
+	// generated summary must be preserved instead of immediately dropped by window().
+	p := &testSummarizeProvider{text: strings.Repeat("S", 600)} // ~150 tokens
+	s := &ContextSummarizer{Provider: p, Model: "m", RecentRatio: 0.7}
+	out, err := s.Fit(context.Background(), "", history(), 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validate(t, out)
+	if !strings.Contains(out[0].Text(), "SSSSSS") {
+		t.Fatalf("freshly generated summary was discarded: out[0]=%q", out[0].Text())
 	}
 }

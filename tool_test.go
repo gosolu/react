@@ -517,3 +517,29 @@ func TestToolHelpersRegistryMiddlewareExecutorAndSchemaEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestSchemaRecursiveSliceAndMapTypes(t *testing.T) {
+	type RecursiveMap map[string]RecursiveMap
+	type RecursiveSlice []RecursiveSlice
+	type Container struct {
+		Tree  RecursiveMap   `json:"tree"`
+		Nodes RecursiveSlice `json:"nodes"`
+		Fixed [4]byte        `json:"fixed"`
+	}
+
+	raw := SchemaFor[Container]()
+	var s map[string]any
+	if err := json.Unmarshal(raw, &s); err != nil {
+		t.Fatalf("invalid schema JSON: %v", err)
+	}
+	props := s["properties"].(map[string]any)
+	if props["tree"].(map[string]any)["type"] != "object" {
+		t.Fatalf("expected object schema for recursive map, got %+v", props["tree"])
+	}
+	if props["nodes"].(map[string]any)["type"] != "array" {
+		t.Fatalf("expected array schema for recursive slice, got %+v", props["nodes"])
+	}
+	if props["fixed"].(map[string]any)["type"] != "array" {
+		t.Fatalf("expected array schema for [4]byte fixed array, got %+v", props["fixed"])
+	}
+}

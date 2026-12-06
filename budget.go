@@ -65,12 +65,13 @@ type budgetCounters struct {
 // nested sub-agent limits and the parent limits are both enforced while keeping
 // sibling sub-agent counters and exceeded states isolated.
 type budgetFrame struct {
-	limits    BudgetLimits
-	counters  budgetCounters
-	startedAt time.Time
-	deadline  time.Time
-	parent    *budgetFrame
-	exceeded  BudgetLimit
+	limits         BudgetLimits
+	counters       budgetCounters
+	inFlightTokens int
+	startedAt      time.Time
+	deadline       time.Time
+	parent         *budgetFrame
+	exceeded       BudgetLimit
 }
 
 type budgetState struct {
@@ -169,15 +170,15 @@ func checkFrameLocked(f *budgetFrame, next budgetCounters, now time.Time) Budget
 }
 
 // checkRequestFrameLocked reports whether a request of est tokens would violate
-// f's request or total-token limit.
+// f's request or total-token limit, accounting for in-flight reservations.
 func checkRequestFrameLocked(f *budgetFrame, est int, now time.Time) BudgetLimit {
 	l := f.limits
 	if l.MaxRequestTokens > 0 && est > l.MaxRequestTokens {
 		return BudgetRequestTokens
 	}
 	if l.MaxTotalTokens > 0 {
-		used := f.counters.usage.InputTokens + f.counters.usage.OutputTokens
-		if used+est > l.MaxTotalTokens {
+		used := f.counters.usage.InputTokens + f.counters.usage.OutputTokens + f.inFlightTokens
+		if used >= l.MaxTotalTokens || est > l.MaxTotalTokens-used {
 			return BudgetTotalTokens
 		}
 	}
@@ -222,25 +223,88 @@ func (b *runBudget) precheck() BudgetLimit {
 	return b.exceeded()
 }
 
-// reserveModelCall reserves one provider call. It returns the violated limit,
-// or "" when the call may proceed.
-func (b *runBudget) reserveModelCall() BudgetLimit {
+// modelReservation holds an in-flight token reservation for one model call.
+// Call Commit on completion or Release on error/cancellation.
+type modelReservation struct {
+	b         *runBudget
+	estTokens int
+	done      bool
+}
+
+func (r *modelReservation) Release() {
+	if r == nil || r.b == nil {
+		return
+	}
+	s := r.b.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r.done {
+		return
+	}
+	r.done = true
+	for f := r.b.frame; f != nil; f = f.parent {
+		f.inFlightTokens -= r.estTokens
+		if f.inFlightTokens < 0 {
+			f.inFlightTokens = 0
+		}
+	}
+}
+
+func (r *modelReservation) Commit(u Usage) {
+	if r == nil || r.b == nil {
+		return
+	}
+	s := r.b.state
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	if !r.done {
+		r.done = true
+		for f := r.b.frame; f != nil; f = f.parent {
+			f.inFlightTokens -= r.estTokens
+			if f.inFlightTokens < 0 {
+				f.inFlightTokens = 0
+			}
+		}
+	}
+	for f := r.b.frame; f != nil; f = f.parent {
+		f.counters.usage.Add(u)
+		if limit := checkFrameLocked(f, f.counters, now); limit != "" {
+			noteChainLocked(r.b.frame, f, limit)
+		}
+	}
+}
+
+// reserveModelCall atomically checks request/total-token limits and reserves
+// one provider call plus estTokens in-flight tokens across the budget chain.
+// It returns the violated limit, or ("", reservation) when the call may proceed.
+func (b *runBudget) reserveModelCall(estTokens int) (BudgetLimit, *modelReservation) {
+	if estTokens < 0 {
+		estTokens = 0
+	}
 	s := b.state
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
 	for f := b.frame; f != nil; f = f.parent {
+		if limit := checkRequestFrameLocked(f, estTokens, now); limit != "" {
+			noteChainLocked(b.frame, f, limit)
+			return limit, nil
+		}
+	}
+	for f := b.frame; f != nil; f = f.parent {
 		next := f.counters
 		next.modelCalls++
 		if limit := checkFrameLocked(f, next, now); limit != "" {
 			noteChainLocked(b.frame, f, limit)
-			return limit
+			return limit, nil
 		}
 	}
 	for f := b.frame; f != nil; f = f.parent {
 		f.counters.modelCalls++
+		f.inFlightTokens += estTokens
 	}
-	return ""
+	return "", &modelReservation{b: b, estTokens: estTokens}
 }
 
 // reserveToolCalls reserves n tool invocations.

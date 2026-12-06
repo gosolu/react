@@ -411,3 +411,40 @@ data: {"choices":[{"finish_reason":"stop"}]}
 		}
 	}
 }
+
+func TestStreamChatCompletionsUsageBeforeDoneAndCtxErr(t *testing.T) {
+	sse := strings.Join([]string{
+		`data: {"choices":[{"delta":{"content":"hi"}}]}`,
+		``,
+		`data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`,
+		``,
+		`data: {"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":5}}`,
+		``,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+
+	var order []react.StreamEventType
+	for ev, err := range StreamChatCompletions(context.Background(), strings.NewReader(sse)) {
+		if err != nil {
+			t.Fatalf("unexpected err: %v", err)
+		}
+		order = append(order, ev.Type)
+	}
+	if len(order) != 3 || order[0] != react.StreamTextDelta || order[1] != react.StreamUsage || order[2] != react.StreamDone {
+		t.Fatalf("expected [TextDelta, Usage, Done], got %v", order)
+	}
+
+	// Canceled context must yield ctx.Err() instead of silently succeeding
+	cctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	var gotErr error
+	for _, err := range StreamChatCompletions(cctx, strings.NewReader(`data: {"choices":[{"delta":{"content":"partial"}}]}`+"\n\n")) {
+		if err != nil {
+			gotErr = err
+		}
+	}
+	if !errors.Is(gotErr, context.Canceled) {
+		t.Fatalf("expected context.Canceled from canceled stream, got %v", gotErr)
+	}
+}

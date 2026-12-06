@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -56,8 +57,17 @@ func (p *Provider) Generate(ctx context.Context, req *react.Request) (*react.Res
 	defer func() { _ = rc.Close() }()
 
 	var msgResp messagesResponse
-	if err := json.NewDecoder(rc).Decode(&msgResp); err != nil {
+	if err := provider.DecodeJSONBody(rc, &msgResp); err != nil {
 		return nil, fmt.Errorf("anthropic: decode response: %w", err)
+	}
+	if msgResp.Error != nil && msgResp.Error.Message != "" {
+		if msgResp.Error.Type != "" {
+			return nil, fmt.Errorf("anthropic: api error: %s (%s)", msgResp.Error.Message, msgResp.Error.Type)
+		}
+		return nil, fmt.Errorf("anthropic: api error: %s", msgResp.Error.Message)
+	}
+	if msgResp.Type == "error" {
+		return nil, fmt.Errorf("anthropic: api error response")
 	}
 
 	msg := react.Message{Role: react.RoleAssistant}
@@ -116,8 +126,12 @@ func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[rea
 
 		for sse, err := range events {
 			if err != nil {
-				if err != io.EOF && ctx.Err() == nil {
-					yield(react.StreamEvent{}, err)
+				if err != io.EOF {
+					if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
+						yield(react.StreamEvent{}, cerr)
+					} else {
+						yield(react.StreamEvent{}, err)
+					}
 				}
 				return
 			}
@@ -126,102 +140,117 @@ func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[rea
 				return
 			}
 
+			trimmedData := strings.TrimSpace(sse.Data)
+			if trimmedData == "" || strings.HasPrefix(trimmedData, ":") {
+				continue
+			}
+
 			eventType := sse.Event
 			if eventType == "" || eventType == "message" {
 				var env struct {
 					Type string `json:"type"`
 				}
-				if json.Unmarshal([]byte(sse.Data), &env) == nil {
-					eventType = env.Type
+				if err := json.Unmarshal([]byte(trimmedData), &env); err != nil {
+					yield(react.StreamEvent{}, fmt.Errorf("anthropic stream invalid json: %w: %s", err, trimmedData))
+					return
 				}
+				eventType = env.Type
 			}
 
 			switch eventType {
 			case "message_start":
 				var start messageStartEvent
-				if json.Unmarshal([]byte(sse.Data), &start) == nil {
-					currentUsage.InputTokens = start.Message.Usage.InputTokens
-					currentUsage.OutputTokens = start.Message.Usage.OutputTokens
-					currentUsage.CacheReadTokens = start.Message.Usage.CacheReadInputTokens
-					currentUsage.CacheWriteTokens = start.Message.Usage.CacheCreationInputTokens
-					u := currentUsage
-					if !yield(react.StreamEvent{Type: react.StreamUsage, Usage: &u}, nil) {
-						return
-					}
+				if err := json.Unmarshal([]byte(trimmedData), &start); err != nil {
+					yield(react.StreamEvent{}, fmt.Errorf("anthropic stream invalid json: %w: %s", err, trimmedData))
+					return
+				}
+				currentUsage.InputTokens = start.Message.Usage.InputTokens
+				currentUsage.OutputTokens = start.Message.Usage.OutputTokens
+				currentUsage.CacheReadTokens = start.Message.Usage.CacheReadInputTokens
+				currentUsage.CacheWriteTokens = start.Message.Usage.CacheCreationInputTokens
+				u := currentUsage
+				if !yield(react.StreamEvent{Type: react.StreamUsage, Usage: &u}, nil) {
+					return
 				}
 			case "content_block_start":
 				var blockStart contentBlockStartEvent
-				if json.Unmarshal([]byte(sse.Data), &blockStart) == nil {
-					switch blockStart.ContentBlock.Type {
-					case "tool_use":
+				if err := json.Unmarshal([]byte(trimmedData), &blockStart); err != nil {
+					yield(react.StreamEvent{}, fmt.Errorf("anthropic stream invalid json: %w: %s", err, trimmedData))
+					return
+				}
+				switch blockStart.ContentBlock.Type {
+				case "tool_use":
+					if !yield(react.StreamEvent{
+						Type:       react.StreamToolCallStart,
+						Index:      blockStart.Index,
+						ToolCallID: blockStart.ContentBlock.ID,
+						ToolName:   blockStart.ContentBlock.Name,
+					}, nil) {
+						return
+					}
+				case "redacted_thinking":
+					if blockStart.ContentBlock.Data != "" {
 						if !yield(react.StreamEvent{
-							Type:       react.StreamToolCallStart,
-							Index:      blockStart.Index,
-							ToolCallID: blockStart.ContentBlock.ID,
-							ToolName:   blockStart.ContentBlock.Name,
+							Type:             react.StreamReasoningDelta,
+							RedactedThinking: blockStart.ContentBlock.Data,
 						}, nil) {
 							return
-						}
-					case "redacted_thinking":
-						if blockStart.ContentBlock.Data != "" {
-							if !yield(react.StreamEvent{
-								Type:             react.StreamReasoningDelta,
-								RedactedThinking: blockStart.ContentBlock.Data,
-							}, nil) {
-								return
-							}
 						}
 					}
 				}
 			case "content_block_delta":
 				var delta contentBlockDeltaEvent
-				if json.Unmarshal([]byte(sse.Data), &delta) == nil {
-					switch delta.Delta.Type {
-					case "text_delta":
-						if !yield(react.StreamEvent{Type: react.StreamTextDelta, Text: delta.Delta.Text}, nil) {
-							return
-						}
-					case "thinking_delta":
-						if !yield(react.StreamEvent{Type: react.StreamReasoningDelta, Text: delta.Delta.Thinking}, nil) {
-							return
-						}
-					case "signature_delta":
-						if !yield(react.StreamEvent{Type: react.StreamReasoningDelta, Signature: delta.Delta.Signature}, nil) {
-							return
-						}
-					case "input_json_delta":
-						if !yield(react.StreamEvent{Type: react.StreamToolCallDelta, Index: delta.Index, ArgsDelta: delta.Delta.PartialJSON}, nil) {
-							return
-						}
+				if err := json.Unmarshal([]byte(trimmedData), &delta); err != nil {
+					yield(react.StreamEvent{}, fmt.Errorf("anthropic stream invalid json: %w: %s", err, trimmedData))
+					return
+				}
+				switch delta.Delta.Type {
+				case "text_delta":
+					if !yield(react.StreamEvent{Type: react.StreamTextDelta, Text: delta.Delta.Text}, nil) {
+						return
+					}
+				case "thinking_delta":
+					if !yield(react.StreamEvent{Type: react.StreamReasoningDelta, Text: delta.Delta.Thinking}, nil) {
+						return
+					}
+				case "signature_delta":
+					if !yield(react.StreamEvent{Type: react.StreamReasoningDelta, Signature: delta.Delta.Signature}, nil) {
+						return
+					}
+				case "input_json_delta":
+					if !yield(react.StreamEvent{Type: react.StreamToolCallDelta, Index: delta.Index, ArgsDelta: delta.Delta.PartialJSON}, nil) {
+						return
 					}
 				}
 			case "message_delta":
 				var msgDelta messageDeltaEvent
-				if json.Unmarshal([]byte(sse.Data), &msgDelta) == nil {
-					if msgDelta.Usage.InputTokens > 0 {
-						currentUsage.InputTokens = msgDelta.Usage.InputTokens
-					}
-					if msgDelta.Usage.OutputTokens > 0 {
-						currentUsage.OutputTokens = msgDelta.Usage.OutputTokens
-					}
-					if msgDelta.Usage.CacheReadInputTokens > 0 {
-						currentUsage.CacheReadTokens = msgDelta.Usage.CacheReadInputTokens
-					}
-					if msgDelta.Usage.CacheCreationInputTokens > 0 {
-						currentUsage.CacheWriteTokens = msgDelta.Usage.CacheCreationInputTokens
-					}
-					u := currentUsage
-					if !yield(react.StreamEvent{Type: react.StreamUsage, Usage: &u}, nil) {
+				if err := json.Unmarshal([]byte(trimmedData), &msgDelta); err != nil {
+					yield(react.StreamEvent{}, fmt.Errorf("anthropic stream invalid json: %w: %s", err, trimmedData))
+					return
+				}
+				if msgDelta.Usage.InputTokens > 0 {
+					currentUsage.InputTokens = msgDelta.Usage.InputTokens
+				}
+				if msgDelta.Usage.OutputTokens > 0 {
+					currentUsage.OutputTokens = msgDelta.Usage.OutputTokens
+				}
+				if msgDelta.Usage.CacheReadInputTokens > 0 {
+					currentUsage.CacheReadTokens = msgDelta.Usage.CacheReadInputTokens
+				}
+				if msgDelta.Usage.CacheCreationInputTokens > 0 {
+					currentUsage.CacheWriteTokens = msgDelta.Usage.CacheCreationInputTokens
+				}
+				u := currentUsage
+				if !yield(react.StreamEvent{Type: react.StreamUsage, Usage: &u}, nil) {
+					return
+				}
+				if msgDelta.Delta.StopReason != "" {
+					finishedCleanly = true
+					if !yield(react.StreamEvent{
+						Type:       react.StreamDone,
+						StopReason: mapStopReason(msgDelta.Delta.StopReason),
+					}, nil) {
 						return
-					}
-					if msgDelta.Delta.StopReason != "" {
-						finishedCleanly = true
-						if !yield(react.StreamEvent{
-							Type:       react.StreamDone,
-							StopReason: mapStopReason(msgDelta.Delta.StopReason),
-						}, nil) {
-							return
-						}
 					}
 				}
 			case "message_stop":
@@ -234,21 +263,25 @@ func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[rea
 			}
 		}
 
-		if !finishedCleanly && ctx.Err() == nil {
-			yield(react.StreamEvent{}, io.ErrUnexpectedEOF)
+		if !finishedCleanly {
+			if cerr := ctx.Err(); cerr != nil {
+				yield(react.StreamEvent{}, cerr)
+			} else {
+				yield(react.StreamEvent{}, io.ErrUnexpectedEOF)
+			}
 		}
 	}
 }
 
 func (p *Provider) headers() map[string]string {
-	h := make(map[string]string, len(p.cfg.Headers)+3)
-	h["Content-Type"] = "application/json"
-	h["anthropic-version"] = DefaultVersion
-	if p.cfg.APIKey != "" {
-		h["x-api-key"] = p.cfg.APIKey
+	base := map[string]string{
+		"Content-Type":      "application/json",
+		"anthropic-version": DefaultVersion,
 	}
-	maps.Copy(h, p.cfg.Headers)
-	return h
+	if p.cfg.APIKey != "" {
+		base["x-api-key"] = p.cfg.APIKey
+	}
+	return provider.MergeHeaders(base, p.cfg.Headers)
 }
 
 func (p *Provider) buildRequestBody(req *react.Request, stream bool) map[string]any {
@@ -480,7 +513,11 @@ type messagesResponse struct {
 	Role       string         `json:"role"`
 	Content    []contentBlock `json:"content"`
 	StopReason string         `json:"stop_reason"`
-	Usage      struct {
+	Error      *struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error,omitempty"`
+	Usage struct {
 		InputTokens              int `json:"input_tokens"`
 		OutputTokens             int `json:"output_tokens"`
 		CacheCreationInputTokens int `json:"cache_creation_input_tokens"`

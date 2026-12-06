@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -41,7 +42,7 @@ func (p *Provider) generateInteractions(ctx context.Context, req *react.Request)
 	defer func() { _ = rc.Close() }()
 
 	var wire interactionResponseWire
-	if err := json.NewDecoder(rc).Decode(&wire); err != nil {
+	if err := provider.DecodeJSONBody(rc, &wire); err != nil {
 		return nil, fmt.Errorf("gemini: decode interaction response: %w", err)
 	}
 
@@ -49,7 +50,10 @@ func (p *Provider) generateInteractions(ctx context.Context, req *react.Request)
 		return nil, fmt.Errorf("gemini api error: %s (code %v)", wire.Error.Message, wire.Error.Code)
 	}
 	if len(wire.Errors) > 0 && wire.Errors[0].Message != "" {
-		return nil, fmt.Errorf("gemini api error: %s (code %s)", wire.Errors[0].Message, wire.Errors[0].Code)
+		return nil, fmt.Errorf("gemini api error: %s (code %v)", wire.Errors[0].Message, wire.Errors[0].Code)
+	}
+	if wire.Status == "failed" {
+		return nil, fmt.Errorf("gemini api error: interaction failed")
 	}
 
 	msg := react.Message{Role: react.RoleAssistant}
@@ -104,7 +108,7 @@ func (p *Provider) generateInteractions(ctx context.Context, req *react.Request)
 		switch wire.Status {
 		case "incomplete":
 			stopReason = react.StopLength
-		case "failed", "cancelled":
+		case "cancelled":
 			stopReason = react.StopContentFilter
 		}
 	}
@@ -127,6 +131,7 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 
 		var toolCallSeen, finishedCleanly bool
 		var toolCallIndex int
+		stepToToolIndex := make(map[int]int)
 
 		events := p.cfg.StreamJSON(
 			ctx,
@@ -138,8 +143,12 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 
 		for sse, sseErr := range events {
 			if sseErr != nil {
-				if sseErr != io.EOF && ctx.Err() == nil {
-					yield(react.StreamEvent{}, sseErr)
+				if sseErr != io.EOF {
+					if cerr := ctx.Err(); cerr != nil && !errors.Is(sseErr, cerr) {
+						yield(react.StreamEvent{}, cerr)
+					} else {
+						yield(react.StreamEvent{}, sseErr)
+					}
 				}
 				return
 			}
@@ -176,6 +185,9 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 						toolCallSeen = true
 						idx := toolCallIndex
 						toolCallIndex++
+						if eventWire.Index != nil {
+							stepToToolIndex[*eventWire.Index] = idx
+						}
 						var argsDelta string
 						if raw := strings.TrimSpace(string(eventWire.Step.Arguments)); raw != "" && raw != "null" && raw != "{}" {
 							argsDelta = raw
@@ -238,6 +250,11 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 							argsDelta = d.PartialArguments
 						}
 						idx := max(toolCallIndex-1, 0)
+						if eventWire.Index != nil {
+							if mapped, ok := stepToToolIndex[*eventWire.Index]; ok {
+								idx = mapped
+							}
+						}
 						if !yield(react.StreamEvent{
 							Type:      react.StreamToolCallDelta,
 							Index:     idx,
@@ -294,6 +311,19 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 
 			case "interaction.requires_action":
 				finishedCleanly = true
+				var usage *interactionUsageWire
+				if eventWire.Interaction != nil {
+					usage = eventWire.Interaction.Usage
+				}
+				if usage == nil {
+					usage = eventWire.Usage
+				}
+				if usage != nil {
+					u := usage.toUsage()
+					if !yield(react.StreamEvent{Type: react.StreamUsage, Usage: &u}, nil) {
+						return
+					}
+				}
 				if !yield(react.StreamEvent{Type: react.StreamDone, StopReason: react.StopToolCall}, nil) {
 					return
 				}
@@ -338,8 +368,12 @@ func (p *Provider) streamInteractions(ctx context.Context, req *react.Request) i
 			}
 		}
 
-		if !finishedCleanly && ctx.Err() == nil {
-			yield(react.StreamEvent{}, io.ErrUnexpectedEOF)
+		if !finishedCleanly {
+			if cerr := ctx.Err(); cerr != nil {
+				yield(react.StreamEvent{}, cerr)
+			} else {
+				yield(react.StreamEvent{}, io.ErrUnexpectedEOF)
+			}
 		}
 	}
 }
@@ -609,7 +643,7 @@ type interactionResponseWire struct {
 		Status  string `json:"status"`
 	} `json:"error"`
 	Errors []struct {
-		Code    string `json:"code"`
+		Code    any    `json:"code"`
 		Message string `json:"message"`
 	} `json:"errors"`
 }
@@ -655,7 +689,7 @@ func (u *interactionUsageWire) toUsage() react.Usage {
 type interactionStreamEventWire struct {
 	Type        string                `json:"type"`
 	EventType   string                `json:"event_type"`
-	Index       int                   `json:"index"`
+	Index       *int                  `json:"index,omitempty"`
 	Status      string                `json:"status,omitempty"`
 	Step        *interactionStepWire  `json:"step,omitempty"`
 	Delta       *interactionDeltaWire `json:"delta,omitempty"`

@@ -12,6 +12,7 @@ import (
 	"io"
 	"iter"
 	"maps"
+	"math"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -126,6 +127,12 @@ func NewClient(cfg ClientConfig) Client {
 
 func newDefaultHTTPClient() *http.Client {
 	return &http.Client{
+		// Disallow redirects by default so API keys in custom headers
+		// (x-api-key, x-goog-api-key, cfg.Headers) and POST prompt bodies are
+		// never leaked to cross-origin or HTTPS-downgraded targets.
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
 		Transport: &http.Transport{
 			Proxy: http.ProxyFromEnvironment,
 			DialContext: (&net.Dialer{
@@ -195,10 +202,10 @@ func (c *defaultClient) Post(ctx context.Context, url string, headers map[string
 			return nil, lastErr
 		}
 		if wait == 0 {
-			wait = c.baseDelay << attempt
-			wait += time.Duration(rand.Int64N(int64(wait)/2 + 1))
+			wait = backoffDelay(c.baseDelay, c.maxDelay, attempt)
+		} else {
+			wait = min(wait, c.maxDelay)
 		}
-		wait = min(wait, c.maxDelay)
 		select {
 		case <-ctx.Done():
 			return nil, errors.Join(ctx.Err(), lastErr)
@@ -207,12 +214,43 @@ func (c *defaultClient) Post(ctx context.Context, url string, headers map[string
 	}
 }
 
+func backoffDelay(baseDelay, maxDelay time.Duration, attempt int) time.Duration {
+	if maxDelay <= 0 {
+		return 0
+	}
+	wait := baseDelay
+	if wait <= 0 {
+		wait = 500 * time.Millisecond
+	}
+	for range attempt {
+		if wait >= maxDelay/2 {
+			wait = maxDelay
+			break
+		}
+		wait *= 2
+	}
+	if wait > maxDelay {
+		wait = maxDelay
+	}
+	// Equal jitter within [wait/2, wait], preserving jitter even when capped at maxDelay.
+	half := wait / 2
+	span := int64(wait - half)
+	if span <= 0 {
+		return wait
+	}
+	return half + time.Duration(rand.Int64N(span+1))
+}
+
 func parseRetryAfter(val string, now time.Time) time.Duration {
 	val = strings.TrimSpace(val)
 	if val == "" {
 		return 0
 	}
-	if s, err := strconv.Atoi(val); err == nil && s > 0 {
+	const maxSeconds = math.MaxInt64 / int64(time.Second)
+	if s, err := strconv.ParseInt(val, 10, 64); err == nil && s > 0 {
+		if s > maxSeconds {
+			return time.Duration(math.MaxInt64)
+		}
 		return time.Duration(s) * time.Second
 	}
 	if t, err := http.ParseTime(val); err == nil {
@@ -225,9 +263,9 @@ func parseRetryAfter(val string, now time.Time) time.Duration {
 
 func (c *defaultClient) Stream(ctx context.Context, url string, headers map[string]string, body io.Reader) iter.Seq2[SSEEvent, error] {
 	return func(yield func(SSEEvent, error) bool) {
-		streamHeaders := make(map[string]string, len(headers)+1)
-		maps.Copy(streamHeaders, headers)
-		streamHeaders["Accept"] = "text/event-stream"
+		streamHeaders := MergeHeaders(headers, map[string]string{
+			"Accept": "text/event-stream",
+		})
 
 		rc, err := c.Post(ctx, url, streamHeaders, body)
 		if err != nil {
@@ -244,6 +282,39 @@ func (c *defaultClient) Stream(ctx context.Context, url string, headers map[stri
 	}
 }
 
+// MaxResponseBytes caps non-streaming JSON response bodies to prevent OOM DoS
+// while allowing draining to EOF for HTTP/1.1 keep-alive connection reuse.
+const MaxResponseBytes int64 = 64 << 20
+
+// DecodeJSONBody reads up to MaxResponseBytes from r (draining to EOF for
+// HTTP/1.1 connection reuse) and unmarshals the JSON payload into dst.
+func DecodeJSONBody(r io.Reader, dst any) error {
+	data, err := io.ReadAll(io.LimitReader(r, MaxResponseBytes+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > MaxResponseBytes {
+		return fmt.Errorf("response body exceeds %d bytes", MaxResponseBytes)
+	}
+	return json.Unmarshal(data, dst)
+}
+
+// MergeHeaders merges header maps in order using canonical HTTP header keys so
+// overrides with different casing deterministically replace earlier entries.
+func MergeHeaders(headerMaps ...map[string]string) map[string]string {
+	total := 0
+	for _, m := range headerMaps {
+		total += len(m)
+	}
+	out := make(map[string]string, total)
+	for _, m := range headerMaps {
+		for k, v := range m {
+			out[http.CanonicalHeaderKey(k)] = v
+		}
+	}
+	return out
+}
+
 func (c Config) client() Client {
 	if c.Client != nil {
 		return c.Client
@@ -254,14 +325,11 @@ func (c Config) client() Client {
 // BearerHeaders builds a header map with Content-Type, Bearer Authorization (if APIKey is set),
 // any provider default headers, and c.Headers overrides.
 func (c Config) BearerHeaders(defaults map[string]string) map[string]string {
-	headers := make(map[string]string, len(defaults)+len(c.Headers)+2)
-	headers["Content-Type"] = "application/json"
+	base := map[string]string{"Content-Type": "application/json"}
 	if c.APIKey != "" {
-		headers["Authorization"] = "Bearer " + c.APIKey
+		base["Authorization"] = "Bearer " + c.APIKey
 	}
-	maps.Copy(headers, defaults)
-	maps.Copy(headers, c.Headers)
-	return headers
+	return MergeHeaders(base, defaults, c.Headers)
 }
 
 // PostJSON marshals payload as JSON and invokes Client.Post.

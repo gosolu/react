@@ -25,14 +25,19 @@ func (f SkillSourceFunc) Skills() ([]*Skill, error) { return f() }
 
 // SkillFS discovers skills under root within fsys: root itself if it contains a
 // SKILL.md, otherwise each immediate subdirectory containing one. Use this
-// with //go:embed to ship skills inside plugins.
+// with //go:embed to ship skills inside plugins. For OS directories, prefer
+// SkillDir so symlink confinement is enforced.
 func SkillFS(fsys fs.FS, root string) SkillSource {
+	return skillFSWithRoot(fsys, root, "")
+}
+
+func skillFSWithRoot(fsys fs.FS, root, rootDir string) SkillSource {
 	if root == "" {
 		root = "."
 	}
 	return SkillSourceFunc(func() ([]*Skill, error) {
 		if _, err := fs.Stat(fsys, path.Join(root, FileName)); err == nil {
-			s, err := NewSkill(fsys, root)
+			s, err := newSkillWithRoot(fsys, root, rootDir)
 			if err != nil {
 				return nil, err
 			}
@@ -52,7 +57,7 @@ func SkillFS(fsys fs.FS, root string) SkillSource {
 			if _, err := fs.Stat(fsys, path.Join(dir, FileName)); err != nil {
 				continue
 			}
-			s, err := NewSkill(fsys, dir)
+			s, err := newSkillWithRoot(fsys, dir, rootDir)
 			if err != nil {
 				errs = append(errs, err)
 				continue
@@ -69,11 +74,7 @@ func SkillDir(dir string) SkillSource {
 		if _, err := os.Stat(dir); errors.Is(err, fs.ErrNotExist) {
 			return nil, nil
 		}
-		skills, err := SkillFS(os.DirFS(dir), ".").Skills()
-		for _, s := range skills {
-			s.rootDir = dir
-		}
-		return skills, err
+		return skillFSWithRoot(os.DirFS(dir), ".", dir).Skills()
 	})
 }
 

@@ -85,15 +85,22 @@ type PermissionRules struct {
 	Fallback PermissionPolicy
 }
 
+type ruleMatchMode int
+
+const (
+	matchModeAllow ruleMatchMode = iota
+	matchModeDenyOrAsk
+)
+
 func (r PermissionRules) Check(ctx context.Context, s ToolSpec, c ToolCall) PolicyDecision {
 	switch {
-	case matchRules(r.Deny, s, c):
+	case matchRulesMode(r.Deny, s, c, matchModeDenyOrAsk):
 		return PolicyDeny
-	case matchRules(r.Ask, s, c):
+	case matchRulesMode(r.Ask, s, c, matchModeDenyOrAsk):
 		return PolicyAsk
-	case matchRules(r.Allow, s, c):
+	case matchRulesMode(r.Allow, s, c, matchModeAllow):
 		return PolicyAllow
-	case !s.Annotations.Destructive && matchRules(ActiveSkillAllowedTools(ctx), s, c):
+	case !s.Annotations.Destructive && matchRulesMode(ActiveSkillAllowedTools(ctx), s, c, matchModeAllow):
 		return PolicyAllow
 	}
 	if r.Fallback != nil {
@@ -103,8 +110,12 @@ func (r PermissionRules) Check(ctx context.Context, s ToolSpec, c ToolCall) Poli
 }
 
 func matchRules(patterns []string, s ToolSpec, c ToolCall) bool {
+	return matchRulesMode(patterns, s, c, matchModeAllow)
+}
+
+func matchRulesMode(patterns []string, s ToolSpec, c ToolCall, mode ruleMatchMode) bool {
 	for _, p := range patterns {
-		if matchRule(p, s, c) {
+		if matchRuleMode(p, s, c, mode) {
 			return true
 		}
 	}
@@ -135,6 +146,10 @@ func getCommandArg(argMap map[string]any) (string, bool) {
 }
 
 func matchRule(p string, s ToolSpec, c ToolCall) bool {
+	return matchRuleMode(p, s, c, matchModeAllow)
+}
+
+func matchRuleMode(p string, s ToolSpec, c ToolCall, mode ruleMatchMode) bool {
 	toolPattern, rest, ok := strings.Cut(p, "(")
 	if !ok || !strings.HasSuffix(rest, ")") {
 		return match([]string{p}, s.Name)
@@ -163,16 +178,23 @@ func matchRule(p string, s ToolSpec, c ToolCall) bool {
 		if !hasCmd {
 			return false
 		}
-		return matchShellCommand(argPattern, cmdVal)
+		return matchShellCommandMode(argPattern, cmdVal, mode)
 	}
 
-	return matchStructuredArgs(argPattern, argMap)
+	return matchStructuredArgsMode(argPattern, argMap, mode)
 }
 
 func matchShellCommand(argPattern, cmdVal string) bool {
+	return matchShellCommandMode(argPattern, cmdVal, matchModeAllow)
+}
+
+func matchShellCommandMode(argPattern, cmdVal string, mode ruleMatchMode) bool {
 	cmdVal = strings.TrimSpace(cmdVal)
 	if cmdVal == "" {
 		return false
+	}
+	if mode == matchModeDenyOrAsk {
+		return matchShellCommandDenyOrAsk(argPattern, cmdVal)
 	}
 
 	// Reject all redirection, expansion, chaining, and quoting metacharacters.
@@ -185,7 +207,7 @@ func matchShellCommand(argPattern, cmdVal string) bool {
 		return false
 	}
 
-	trimmed := strings.Trim(argPattern, "*")
+	trimmed := strings.TrimRight(argPattern, "*")
 	if strings.HasSuffix(trimmed, ":") {
 		// Colon prefix form: e.g. "git:*" or "git:"
 		colonPrefix := strings.TrimSuffix(trimmed, ":")
@@ -199,17 +221,10 @@ func matchShellCommand(argPattern, cmdVal string) bool {
 			}
 		}
 
-		// Block dangerous flags for known prefix tools that can execute arbitrary
-		// commands or override system configuration (e.g. git -c, --config, --exec-path).
-		if prefixTokens[0] == "git" {
-			for _, tok := range cmdTokens {
-				if tok == "-c" || strings.HasPrefix(tok, "-c") ||
-					strings.HasPrefix(tok, "--config") ||
-					strings.HasPrefix(tok, "--exec-path") ||
-					strings.HasPrefix(tok, "--upload-pack") {
-					return false
-				}
-			}
+		// Block dangerous subcommands and flags for git that can execute arbitrary
+		// commands or load untrusted repository configuration/hooks.
+		if prefixTokens[0] == "git" && hasDangerousGitArgs(cmdTokens) {
+			return false
 		}
 
 		return true
@@ -234,6 +249,204 @@ func matchShellCommand(argPattern, cmdVal string) bool {
 	return true
 }
 
+func hasDangerousGitArgs(cmdTokens []string) bool {
+	for i := 1; i < len(cmdTokens); i++ {
+		tok := cmdTokens[i]
+		switch tok {
+		case "-c", "-C", "-x", "--ext-diff", "--paginate",
+			"config", "rebase", "bisect", "submodule", "filter-branch",
+			"difftool", "mergetool", "remote", "alias":
+			return true
+		}
+		if strings.HasPrefix(tok, "-c") ||
+			strings.HasPrefix(tok, "-C") ||
+			strings.HasPrefix(tok, "--config") ||
+			strings.HasPrefix(tok, "--exec-path") ||
+			strings.HasPrefix(tok, "--exec") ||
+			strings.HasPrefix(tok, "--extcmd") ||
+			strings.HasPrefix(tok, "--upload-pack") ||
+			strings.HasPrefix(tok, "--receive-pack") ||
+			strings.HasPrefix(tok, "--git-dir") ||
+			strings.HasPrefix(tok, "--work-tree") ||
+			strings.HasPrefix(tok, "--pager") {
+			return true
+		}
+	}
+	return false
+}
+
+// matchShellCommandDenyOrAsk matches shell commands conservatively for Deny/Ask
+// rules so metacharacters, quoting, command chaining, or wildcards cannot
+// bypass a restriction.
+func matchShellCommandDenyOrAsk(argPattern, cmdVal string) bool {
+	argPattern = strings.TrimSpace(argPattern)
+	if argPattern == "" {
+		return false
+	}
+	segments := splitShellSegments(cmdVal)
+	if len(segments) == 0 {
+		return false
+	}
+
+	trimmed := strings.TrimRight(argPattern, "*")
+	if strings.HasSuffix(trimmed, ":") {
+		colonPrefix := strings.TrimSuffix(trimmed, ":")
+		prefixTokens := strings.Fields(colonPrefix)
+		if len(prefixTokens) == 0 {
+			return false
+		}
+		for _, seg := range segments {
+			if matchShellSegmentPrefix(seg, prefixTokens) {
+				return true
+			}
+		}
+		return false
+	}
+
+	if strings.ContainsAny(argPattern, "*?") {
+		for _, seg := range segments {
+			raw := strings.Join(seg, " ")
+			if wildcardMatch(argPattern, raw) {
+				return true
+			}
+			if len(seg) > 0 {
+				base := path.Base(seg[0])
+				if base != seg[0] {
+					norm := append([]string{base}, seg[1:]...)
+					if wildcardMatch(argPattern, strings.Join(norm, " ")) {
+						return true
+					}
+				}
+			}
+		}
+		return false
+	}
+
+	patternTokens := strings.Fields(argPattern)
+	if len(patternTokens) == 0 {
+		return false
+	}
+	for _, seg := range segments {
+		if len(seg) != len(patternTokens) {
+			continue
+		}
+		if matchShellSegmentPrefix(seg, patternTokens) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchShellSegmentPrefix(seg, prefix []string) bool {
+	if len(seg) < len(prefix) {
+		return false
+	}
+	if seg[0] != prefix[0] && path.Base(seg[0]) != prefix[0] {
+		return false
+	}
+	for i := 1; i < len(prefix); i++ {
+		if seg[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// splitShellSegments splits a shell command string on chaining/subshell
+// separators and extracts cleaned tokens per segment.
+func splitShellSegments(cmd string) [][]string {
+	var segments [][]string
+	var cur []string
+	var tok strings.Builder
+
+	flushTok := func() {
+		if tok.Len() == 0 {
+			return
+		}
+		t := strings.TrimLeft(tok.String(), "$")
+		if t != "" {
+			cur = append(cur, t)
+		}
+		tok.Reset()
+	}
+	flushSeg := func() {
+		flushTok()
+		for len(cur) > 0 && isShellEnvAssign(cur[0]) {
+			cur = cur[1:]
+		}
+		if len(cur) > 0 {
+			segments = append(segments, cur)
+			cur = nil
+		}
+	}
+
+	for i := 0; i < len(cmd); i++ {
+		ch := cmd[i]
+		switch ch {
+		case ';', '|', '&', '\n', '\r', '(', ')', '{', '}', '`':
+			flushSeg()
+		case ' ', '\t':
+			flushTok()
+		case '"', '\'':
+			// Strip quote characters so `"rm"` or `rm "/"` still matches `rm`.
+		case '\\':
+			if i+1 < len(cmd) {
+				i++
+				tok.WriteByte(cmd[i])
+			}
+		default:
+			tok.WriteByte(ch)
+		}
+	}
+	flushSeg()
+	return segments
+}
+
+func isShellEnvAssign(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i, r := range tok[:eq] {
+		isLetter := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_'
+		isDigit := r >= '0' && r <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if i > 0 && !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+// wildcardMatch matches pattern against value where '*' matches any sequence
+// of characters (including spaces and slashes) and '?' matches any single byte.
+func wildcardMatch(pattern, value string) bool {
+	pi, vi := 0, 0
+	starIdx, matchIdx := -1, 0
+	for vi < len(value) {
+		if pi < len(pattern) && (pattern[pi] == '?' || pattern[pi] == value[vi]) {
+			pi++
+			vi++
+		} else if pi < len(pattern) && pattern[pi] == '*' {
+			starIdx = pi
+			matchIdx = vi
+			pi++
+		} else if starIdx != -1 {
+			pi = starIdx + 1
+			matchIdx++
+			vi = matchIdx
+		} else {
+			return false
+		}
+	}
+	for pi < len(pattern) && pattern[pi] == '*' {
+		pi++
+	}
+	return pi == len(pattern)
+}
+
 // targetFields lists common parameter names that identify the target resource of a tool call.
 var targetFields = []string{
 	"path", "file", "filepath", "filename", "dir", "directory",
@@ -242,6 +455,10 @@ var targetFields = []string{
 }
 
 func matchStructuredArgs(argPattern string, argMap map[string]any) bool {
+	return matchStructuredArgsMode(argPattern, argMap, matchModeAllow)
+}
+
+func matchStructuredArgsMode(argPattern string, argMap map[string]any, mode ruleMatchMode) bool {
 	if field, valPat, ok := strings.Cut(argPattern, ":"); ok {
 		field = strings.TrimSpace(field)
 		valPat = strings.TrimSpace(valPat)
@@ -261,20 +478,23 @@ func matchStructuredArgs(argPattern string, argMap map[string]any) bool {
 
 	// For unscoped patterns without a field name (e.g. "write_file(/tmp/*)"):
 	// 1. If known target/resource fields exist, evaluate ONLY those fields.
-	//    Every present target field must match (e.g. for copy, both source & destination).
-	//    Payload fields like "content", "data", or "body" are ignored so an attacker cannot
-	//    smuggle an allowed path into the content to bypass restrictions.
-	var matchedTarget bool
+	//    For Allow rules every present target field must match (AND) to prevent smuggling.
+	//    For Deny/Ask rules any matching target field triggers the rule (OR).
+	var foundTarget bool
 	for _, f := range targetFields {
 		if val, exists := argMap[f]; exists {
-			matchedTarget = true
-			if !matchGlob(argPattern, fmt.Sprint(val)) {
+			foundTarget = true
+			matched := matchGlob(argPattern, fmt.Sprint(val))
+			if mode == matchModeDenyOrAsk && matched {
+				return true
+			}
+			if mode == matchModeAllow && !matched {
 				return false
 			}
 		}
 	}
-	if matchedTarget {
-		return true
+	if foundTarget {
+		return mode == matchModeAllow
 	}
 
 	// 2. If no target field exists:
@@ -285,18 +505,22 @@ func matchStructuredArgs(argPattern string, argMap map[string]any) bool {
 		}
 	}
 
-	// If there are multiple fields and no recognized target field,
-	// require all string fields to match to prevent argument smuggling.
+	// Multiple unrecognized fields: Allow requires all string fields to match (AND),
+	// while Deny/Ask triggers if any string field matches (OR).
 	hasString := false
 	for _, v := range argMap {
 		if strVal, ok := v.(string); ok {
 			hasString = true
-			if !matchGlob(argPattern, strVal) {
+			matched := matchGlob(argPattern, strVal)
+			if mode == matchModeDenyOrAsk && matched {
+				return true
+			}
+			if mode == matchModeAllow && !matched {
 				return false
 			}
 		}
 	}
-	return hasString
+	return mode == matchModeAllow && hasString
 }
 
 // isFieldSelector distinguishes "field:pattern" selectors from URL schemes
@@ -338,11 +562,15 @@ func cleanPath(p string) string {
 		return p
 	}
 	p = strings.ReplaceAll(p, "\\", "/")
+	relDot := strings.HasPrefix(p, "./")
 	hasDoubleStar := strings.HasSuffix(p, "/**")
 	hasSingleStar := strings.HasSuffix(p, "/*")
 	cleaned := path.Clean(p)
 	if hasDoubleStar {
 		if cleaned == "**" || cleaned == "." {
+			if relDot {
+				return "./**"
+			}
 			return "**"
 		}
 		if !strings.HasSuffix(cleaned, "/**") {
@@ -350,6 +578,9 @@ func cleanPath(p string) string {
 		}
 	} else if hasSingleStar {
 		if cleaned == "*" || cleaned == "." {
+			if relDot {
+				return "./*"
+			}
 			return "*"
 		}
 		if !strings.HasSuffix(cleaned, "/*") && !strings.HasSuffix(cleaned, "/**") {
@@ -357,6 +588,16 @@ func cleanPath(p string) string {
 		}
 	}
 	return cleaned
+}
+
+func isWithinRelativeRoot(cValue string) bool {
+	if cValue == "" || strings.HasPrefix(cValue, "/") || cValue == ".." || strings.HasPrefix(cValue, "../") {
+		return false
+	}
+	if len(cValue) >= 2 && cValue[1] == ':' && ((cValue[0] >= 'a' && cValue[0] <= 'z') || (cValue[0] >= 'A' && cValue[0] <= 'Z')) {
+		return false
+	}
+	return true
 }
 
 func matchGlob(pattern, value string) bool {
@@ -369,6 +610,12 @@ func matchGlob(pattern, value string) bool {
 	if isPath {
 		cPattern := cleanPath(pattern)
 		cValue := cleanPath(value)
+		if cPattern == "./**" {
+			return isWithinRelativeRoot(cValue)
+		}
+		if cPattern == "./*" {
+			return isWithinRelativeRoot(cValue) && cValue != "." && !strings.Contains(cValue, "/")
+		}
 		if cPattern == "*" || cPattern == "**" || cPattern == cValue {
 			return true
 		}

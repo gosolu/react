@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 )
 
 type depthKey struct{}
@@ -76,9 +77,17 @@ func (a *Agent) AsTool(name, description string) Tool {
 		}()
 
 		cctx := context.WithValue(ctx, depthKey{}, depthFrom(ctx)+1)
+		var active atomic.Bool
+		active.Store(true)
+		defer active.Store(false)
 		sink := emitFunc(func(Event) bool { return true })
 		if parent := emitterFrom(ctx); parent != nil {
-			sink = parent
+			sink = func(ev Event) bool {
+				if !active.Load() || ctx.Err() != nil {
+					return false
+				}
+				return parent(ev)
+			}
 		}
 		res, err := a.execute(cctx, "", in.Task, runConfig{}, streamModeFrom(ctx), sink)
 		if err != nil {

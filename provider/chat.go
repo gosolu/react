@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"iter"
@@ -448,7 +449,7 @@ type ChatCompletionChunk struct {
 // ParseChatCompletionsResponse parses a non-streaming /chat/completions response.
 func ParseChatCompletionsResponse(r io.Reader) (*react.Response, error) {
 	var chatResp ChatCompletionResponse
-	if err := json.NewDecoder(r).Decode(&chatResp); err != nil {
+	if err := DecodeJSONBody(r, &chatResp); err != nil {
 		return nil, fmt.Errorf("chat completions: decode response: %w", err)
 	}
 	if chatResp.Error != nil && chatResp.Error.Message != "" {
@@ -520,16 +521,35 @@ func StreamChatCompletions(ctx context.Context, r io.Reader) iter.Seq2[react.Str
 func StreamChatCompletionsEvents(ctx context.Context, events iter.Seq2[SSEEvent, error]) iter.Seq2[react.StreamEvent, error] {
 	return func(yield func(react.StreamEvent, error) bool) {
 		seenTools := make(map[int]bool)
-		var finishedCleanly bool
+		var (
+			finishedCleanly bool
+			pendingStop     react.StopReason
+			doneYielded     bool
+		)
+		emitDone := func() bool {
+			if doneYielded || !finishedCleanly {
+				return true
+			}
+			doneYielded = true
+			return yield(react.StreamEvent{
+				Type:       react.StreamDone,
+				StopReason: pendingStop,
+			}, nil)
+		}
 
 		for sse, err := range events {
 			if err != nil {
-				if err != io.EOF && ctx.Err() == nil {
-					yield(react.StreamEvent{}, err)
+				if err != io.EOF {
+					if cerr := ctx.Err(); cerr != nil && !errors.Is(err, cerr) {
+						yield(react.StreamEvent{}, cerr)
+					} else {
+						yield(react.StreamEvent{}, err)
+					}
 				}
 				return
 			}
 			if sse.Data == "[DONE]" {
+				emitDone()
 				return
 			}
 			if err := CheckSSEError(sse, "provider stream error"); err != nil {
@@ -613,17 +633,18 @@ func StreamChatCompletionsEvents(ctx context.Context, events iter.Seq2[SSEEvent,
 				if len(seenTools) > 0 && stopReason == react.StopEnd {
 					stopReason = react.StopToolCall
 				}
-				if !yield(react.StreamEvent{
-					Type:       react.StreamDone,
-					StopReason: stopReason,
-				}, nil) {
-					return
-				}
+				pendingStop = stopReason
 			}
 		}
 
-		if !finishedCleanly && ctx.Err() == nil {
-			yield(react.StreamEvent{}, io.ErrUnexpectedEOF)
+		if finishedCleanly {
+			emitDone()
+			return
 		}
+		if cerr := ctx.Err(); cerr != nil {
+			yield(react.StreamEvent{}, cerr)
+			return
+		}
+		yield(react.StreamEvent{}, io.ErrUnexpectedEOF)
 	}
 }

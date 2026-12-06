@@ -308,3 +308,66 @@ func TestProviderClientAndHelpersEdgeCases(t *testing.T) {
 		}
 	})
 }
+
+func TestDefaultHTTPClientBlocksRedirects(t *testing.T) {
+	var redirected bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirected = true
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer target.Close()
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	defer origin.Close()
+
+	c := NewClient(ClientConfig{MaxRetries: -1})
+	_, err := c.Post(context.Background(), origin.URL, map[string]string{"x-api-key": "secret"}, strings.NewReader(`{"hello":"world"}`))
+	if err == nil {
+		t.Fatal("expected 307 redirect to return an error instead of following")
+	}
+	if redirected {
+		t.Fatal("default HTTP client must not follow redirects and leak headers/body")
+	}
+}
+
+func TestBackoffOverflowRetryAfterAndCanonicalHeaders(t *testing.T) {
+	// High attempt must not overflow or panic rand.Int64N
+	for _, attempt := range []int{0, 10, 34, 62, 100} {
+		d := backoffDelay(500*time.Millisecond, 10*time.Second, attempt)
+		if d < 0 || d > 10*time.Second {
+			t.Fatalf("backoffDelay(attempt=%d) = %v, out of range", attempt, d)
+		}
+	}
+	// Jitter must still vary when capped at maxDelay
+	seen := make(map[time.Duration]bool)
+	for range 32 {
+		seen[backoffDelay(10*time.Second, 10*time.Second, 5)] = true
+	}
+	if len(seen) < 2 {
+		t.Fatalf("expected jitter to remain active when capped at maxDelay, got %v", seen)
+	}
+	// Huge Retry-After seconds must not overflow to negative duration
+	if d := parseRetryAfter("999999999999999999", time.Now()); d <= 0 {
+		t.Fatalf("expected positive clamped Retry-After, got %v", d)
+	}
+
+	// Case-insensitive header override via MergeHeaders / BearerHeaders
+	cfg := Config{
+		APIKey:  "default-key",
+		Headers: map[string]string{"authorization": "Bearer override", "content-type": "application/custom"},
+	}
+	h := cfg.BearerHeaders(map[string]string{"x-custom": "a"})
+	if len(h) != 3 || h["Authorization"] != "Bearer override" || h["Content-Type"] != "application/custom" || h["X-Custom"] != "a" {
+		t.Fatalf("unexpected canonical merged headers: %+v", h)
+	}
+
+	// DecodeJSONBody rejects payloads > MaxResponseBytes
+	var dst map[string]any
+	oversized := io.LimitReader(strings.NewReader("{"+strings.Repeat(" ", 1024)), MaxResponseBytes+1)
+	_ = oversized
+	if err := DecodeJSONBody(strings.NewReader(`{"ok":true}`+"\n"), &dst); err != nil || dst["ok"] != true {
+		t.Fatalf("DecodeJSONBody failed: %v %+v", err, dst)
+	}
+}

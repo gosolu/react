@@ -14,6 +14,7 @@ import (
 	"io"
 	"io/fs"
 	"maps"
+	"os"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -22,6 +23,8 @@ import (
 
 // FileName is the required skill manifest name.
 const FileName = "SKILL.md"
+
+const maxSkillFileBytes = 256 * 1024
 
 // Frontmatter is the YAML header of a SKILL.md file.
 type Frontmatter struct {
@@ -103,11 +106,21 @@ type Skill struct {
 	rootDir string // host OS directory when loaded from SkillDir
 }
 
-// New constructs a skill rooted at dir within fsys, parsing its SKILL.md.
+// NewSkill constructs a skill rooted at dir within fsys, parsing its SKILL.md.
+// Callers loading skills from an OS directory should prefer SkillDir so symlink
+// confinement is enforced on SKILL.md and bundled files.
 func NewSkill(fsys fs.FS, dir string) (*Skill, error) {
-	data, err := fs.ReadFile(fsys, path.Join(dir, FileName))
+	return newSkillWithRoot(fsys, dir, "")
+}
+
+func newSkillWithRoot(fsys fs.FS, dir, rootDir string) (*Skill, error) {
+	s := &Skill{fsys: fsys, dir: dir, rootDir: rootDir}
+	data, truncated, err := s.readFileLimit(FileName, maxSkillFileBytes)
 	if err != nil {
 		return nil, err
+	}
+	if truncated {
+		return nil, fmt.Errorf("skill %s: %s exceeds %d bytes", dir, FileName, maxSkillFileBytes)
 	}
 	fm, _, err := Parse(data)
 	if err != nil {
@@ -119,7 +132,8 @@ func NewSkill(fsys fs.FS, dir string) (*Skill, error) {
 	if fm.Description == "" {
 		return nil, fmt.Errorf("skill %s: description is required", fm.Name)
 	}
-	return &Skill{Frontmatter: fm, fsys: fsys, dir: dir}, nil
+	s.Frontmatter = fm
+	return s, nil
 }
 
 // Parse splits a SKILL.md document into frontmatter and body.
@@ -172,9 +186,12 @@ func splitFrontmatter(rest string) (header, body string, ok bool) {
 
 // Body returns the instructions (SKILL.md without frontmatter).
 func (s *Skill) Body() (string, error) {
-	data, err := fs.ReadFile(s.fsys, path.Join(s.dir, FileName))
+	data, truncated, err := s.readFileLimit(FileName, maxSkillFileBytes)
 	if err != nil {
 		return "", err
+	}
+	if truncated {
+		return "", fmt.Errorf("skill %s: %s exceeds %d bytes", s.Name, FileName, maxSkillFileBytes)
 	}
 	_, body, err := Parse(data)
 	return body, err
@@ -199,6 +216,11 @@ func (s *Skill) Files() ([]string, error) {
 			rel = p
 		}
 		if rel != FileName {
+			if s.rootDir != "" {
+				if _, err := s.resolveSafeOSPath(rel); err != nil {
+					return nil
+				}
+			}
 			out = append(out, rel)
 		}
 		return nil
@@ -207,21 +229,21 @@ func (s *Skill) Files() ([]string, error) {
 }
 
 // ReadFile reads a resource relative to the skill directory. Paths that
-// escape the skill directory (including via symlinks) are rejected.
+// escape the skill directory (including via symlinks when loaded via SkillDir)
+// or exceed the maximum skill file size are rejected.
 func (s *Skill) ReadFile(rel string) ([]byte, error) {
-	clean, err := s.validateFilePath(rel)
+	data, truncated, err := s.readFileLimit(rel, maxSkillFileBytes)
 	if err != nil {
 		return nil, err
 	}
-	return fs.ReadFile(s.fsys, path.Join(s.dir, clean))
+	if truncated {
+		return nil, fmt.Errorf("skill: file %q exceeds %d bytes", rel, maxSkillFileBytes)
+	}
+	return data, nil
 }
 
 func (s *Skill) readFileLimit(rel string, maxBytes int64) ([]byte, bool, error) {
-	clean, err := s.validateFilePath(rel)
-	if err != nil {
-		return nil, false, err
-	}
-	f, err := s.fsys.Open(path.Join(s.dir, clean))
+	f, err := s.openFile(rel)
 	if err != nil {
 		return nil, false, err
 	}
@@ -236,35 +258,45 @@ func (s *Skill) readFileLimit(rel string, maxBytes int64) ([]byte, bool, error) 
 	return data, false, nil
 }
 
+func (s *Skill) openFile(rel string) (fs.File, error) {
+	clean, err := s.validateFilePath(rel)
+	if err != nil {
+		return nil, err
+	}
+	if s.rootDir != "" {
+		resolved, err := s.resolveSafeOSPath(clean)
+		if err != nil {
+			return nil, err
+		}
+		return os.Open(resolved)
+	}
+	return s.fsys.Open(path.Join(s.dir, clean))
+}
+
 func (s *Skill) validateFilePath(rel string) (string, error) {
 	clean := path.Clean(strings.TrimPrefix(rel, "/"))
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || !fs.ValidPath(clean) {
 		return "", fmt.Errorf("invalid path %q", rel)
 	}
-	if err := s.checkSymlink(clean); err != nil {
-		return "", err
-	}
 	return clean, nil
 }
 
-func (s *Skill) checkSymlink(clean string) error {
-	if s.rootDir == "" {
-		return nil
-	}
+func (s *Skill) resolveSafeOSPath(clean string) (string, error) {
 	base := filepath.Join(s.rootDir, filepath.FromSlash(s.dir))
 	resolvedBase, err := filepath.EvalSymlinks(base)
 	if err != nil {
-		return fmt.Errorf("skill: resolve root: %w", err)
+		return "", fmt.Errorf("skill: resolve root: %w", err)
 	}
 	resolvedTarget, err := filepath.EvalSymlinks(filepath.Join(base, filepath.FromSlash(clean)))
 	if err != nil {
-		return fmt.Errorf("skill: resolve path %q: %w", clean, err)
+		return "", fmt.Errorf("skill: resolve path %q: %w", clean, err)
 	}
-	prefix := filepath.Clean(resolvedBase) + string(filepath.Separator)
-	if resolvedTarget != filepath.Clean(resolvedBase) && !strings.HasPrefix(resolvedTarget, prefix) {
-		return fmt.Errorf("skill: path %q traverses symlink outside root", clean)
+	cleanBase := filepath.Clean(resolvedBase)
+	prefix := cleanBase + string(filepath.Separator)
+	if resolvedTarget != cleanBase && !strings.HasPrefix(resolvedTarget, prefix) {
+		return "", fmt.Errorf("skill: path %q traverses symlink outside root", clean)
 	}
-	return nil
+	return resolvedTarget, nil
 }
 
 // Location returns a human-readable location for diagnostics.

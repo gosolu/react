@@ -62,11 +62,21 @@ func schemaOf(t reflect.Type, visiting map[reflect.Type]bool) map[string]any {
 	case reflect.Float32, reflect.Float64:
 		return map[string]any{"type": "number"}
 	case reflect.Slice, reflect.Array:
-		if t.Elem().Kind() == reflect.Uint8 {
+		if t.Kind() == reflect.Slice && t.Elem().Kind() == reflect.Uint8 {
 			return map[string]any{"type": "string", "contentEncoding": "base64"}
 		}
+		if visiting[t] {
+			return map[string]any{"type": "array"} // recursive type: stop
+		}
+		visiting[t] = true
+		defer delete(visiting, t)
 		return map[string]any{"type": "array", "items": schemaOf(t.Elem(), visiting)}
 	case reflect.Map:
+		if visiting[t] {
+			return map[string]any{"type": "object"} // recursive type: stop
+		}
+		visiting[t] = true
+		defer delete(visiting, t)
 		return map[string]any{"type": "object", "additionalProperties": schemaOf(t.Elem(), visiting)}
 	case reflect.Struct:
 		if visiting[t] {

@@ -74,17 +74,17 @@ func (p *Provider) Stream(ctx context.Context, req *react.Request) iter.Seq2[rea
 }
 
 func (p *Provider) headers() map[string]string {
-	h := make(map[string]string, len(p.cfg.Headers)+2)
-	h["Content-Type"] = "application/json"
+	base := map[string]string{
+		"Content-Type": "application/json",
+	}
 	if p.cfg.APIKey != "" {
 		if strings.HasPrefix(p.cfg.APIKey, "Bearer ") {
-			h["Authorization"] = p.cfg.APIKey
+			base["Authorization"] = p.cfg.APIKey
 		} else {
-			h["x-goog-api-key"] = p.cfg.APIKey
+			base["x-goog-api-key"] = p.cfg.APIKey
 		}
 	}
-	maps.Copy(h, p.cfg.Headers)
-	return h
+	return provider.MergeHeaders(base, p.cfg.Headers)
 }
 
 // Shared Gemini helpers

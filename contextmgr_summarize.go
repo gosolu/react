@@ -78,6 +78,32 @@ func (s *ContextSummarizer) Fit(ctx context.Context, system string, msgs []Messa
 	}
 	cutMsg := us[cut].start
 	if cutMsg == 0 {
+		// Single user prompt followed by multiple tool-calling units: preserve
+		// the initial user prompt and summarize oldest intermediate units.
+		if len(us) > 2 && msgs[us[0].start].Role == RoleUser {
+			mid := len(us) - 1
+			kept := us[0].tokens + us[mid].tokens
+			for i := mid - 1; i >= 1; i-- {
+				if float64(kept+us[i].tokens) > ratio*float64(avail) {
+					break
+				}
+				kept += us[i].tokens
+				mid = i
+			}
+			if mid > 1 {
+				summary, err := s.summarize(ctx, msgs[us[0].end:us[mid].start])
+				if err != nil {
+					return nil, fmt.Errorf("contextmgr: summarize: %w", err)
+				}
+				prefix := make([]Message, 0, us[0].end-us[0].start+2)
+				prefix = append(prefix, msgs[us[0].start:us[0].end]...)
+				prefix = append(prefix,
+					AssistantText("[Summary of the earlier steps]\n"+sanitizeSystemReminderTags(summary)),
+					UserText("Continue from this summary."),
+				)
+				return trimSuffixPreservingPrefix(system, prefix, msgs[us[mid].start:], budget, est), nil
+			}
+		}
 		return window(system, msgs, budget, est), nil
 	}
 
@@ -85,13 +111,69 @@ func (s *ContextSummarizer) Fit(ctx context.Context, system string, msgs []Messa
 	if err != nil {
 		return nil, fmt.Errorf("contextmgr: summarize: %w", err)
 	}
-	out := make([]Message, 0, len(msgs)-cutMsg+2)
-	out = append(out,
-		UserText("[Summary of the earlier conversation]\n"+sanitizeSystemReminderTags(summary)),
+	prefix := []Message{
+		UserText("[Summary of the earlier conversation]\n" + sanitizeSystemReminderTags(summary)),
 		AssistantText("Understood. I'll continue from this summary."),
-	)
-	out = append(out, msgs[cutMsg:]...)
-	return window(system, out, budget, est), nil
+	}
+	return trimSuffixPreservingPrefix(system, prefix, msgs[cutMsg:], budget, est), nil
+}
+
+// trimSuffixPreservingPrefix combines prefix and suffix, trimming older units
+// from suffix if needed to fit within budget without ever discarding prefix.
+func trimSuffixPreservingPrefix(system string, prefix, suffix []Message, budget int, est TokenEstimator) []Message {
+	avail := budget - EstimateText(system)
+	prefixTokens := 0
+	for _, m := range prefix {
+		prefixTokens += est(m)
+	}
+	remBudget := avail - prefixTokens
+	if len(suffix) == 0 {
+		return prefix
+	}
+	us := splitUnits(suffix, est)
+	suffixTokens := 0
+	for _, u := range us {
+		suffixTokens += u.tokens
+	}
+	if suffixTokens <= remBudget {
+		out := make([]Message, 0, len(prefix)+len(suffix))
+		out = append(out, prefix...)
+		out = append(out, suffix...)
+		return out
+	}
+
+	keep := lastUserUnit(suffix, us)
+	start := 0
+	for suffixTokens > remBudget && start < keep {
+		suffixTokens -= us[start].tokens
+		start++
+	}
+	for start < keep && suffix[us[start].start].Role != RoleUser {
+		suffixTokens -= us[start].tokens
+		start++
+	}
+	if suffixTokens > remBudget && start == keep && keep+1 < len(us)-1 {
+		midStart := keep + 1
+		for suffixTokens > remBudget && midStart < len(us)-1 {
+			suffixTokens -= us[midStart].tokens
+			midStart++
+		}
+		if midStart > keep+1 {
+			head := suffix[us[keep].start:us[keep].end]
+			tail := suffix[us[midStart].start:]
+			out := make([]Message, 0, len(prefix)+len(head)+len(tail))
+			out = append(out, prefix...)
+			out = append(out, head...)
+			out = append(out, tail...)
+			return out
+		}
+	}
+
+	tail := suffix[us[start].start:]
+	out := make([]Message, 0, len(prefix)+len(tail))
+	out = append(out, prefix...)
+	out = append(out, tail...)
+	return out
 }
 
 func (s *ContextSummarizer) summarize(ctx context.Context, msgs []Message) (string, error) {
@@ -124,20 +206,24 @@ func (s *ContextSummarizer) summarize(ctx context.Context, msgs []Message) (stri
 		MaxTokens: maxTok,
 	}
 	rb := runBudgetFrom(ctx)
+	var modelRes *modelReservation
 	if rb != nil {
-		if limit := rb.checkRequestTokens(estimateRequestTokens(req)); limit != "" {
+		var limit BudgetLimit
+		limit, modelRes = rb.reserveModelCall(estimateRequestTokens(req))
+		if limit != "" {
 			return "", budgetError(limit)
 		}
-		if limit := rb.reserveModelCall(); limit != "" {
-			return "", budgetError(limit)
-		}
+		defer modelRes.Release()
 	}
 	resp, err := s.Provider.Generate(ctx, req)
 	if err != nil {
+		if rb != nil && rb.wallExpired() {
+			return "", budgetError(BudgetWallTime)
+		}
 		return "", err
 	}
-	if rb != nil {
-		rb.addUsage(resp.Usage)
+	if modelRes != nil {
+		modelRes.Commit(resp.Usage)
 		if limit := rb.exceeded(); limit != "" {
 			return "", budgetError(limit)
 		}

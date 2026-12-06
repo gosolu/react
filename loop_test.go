@@ -6,6 +6,7 @@ import (
 	"errors"
 	"iter"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -595,5 +596,183 @@ func TestLoopBudgetSubagentAndStreamPanicEdgeCases(t *testing.T) {
 	}
 	if gotStreamErr == nil || !strings.Contains(gotStreamErr.Error(), "panic recovered") {
 		t.Fatalf("expected recovered panic error from Stream, got %v", gotStreamErr)
+	}
+}
+
+func TestSubagentTimeoutDuringStreamDoesNotPanicOrRace(t *testing.T) {
+	unblockChild := make(chan struct{})
+	childDone := make(chan struct{})
+
+	childProv := &stubProvider{
+		streamFn: func(ctx context.Context, _ *Request) iter.Seq2[StreamEvent, error] {
+			return func(yield func(StreamEvent, error) bool) {
+				defer close(childDone)
+				// Ignore ctx.Done briefly so the parent's Stream finishes and closes ch
+				// before the sub-agent emits/unwinds.
+				<-unblockChild
+				yield(StreamEvent{Type: StreamTextDelta, Text: "late-delta"}, nil)
+				yield(StreamEvent{Type: StreamDone, StopReason: StopEnd}, nil)
+			}
+		},
+	}
+	child, err := New(WithName("child"), WithProvider(childProv))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	parentProv := newStubProvider(
+		stubStep{resp: &Response{
+			Message:    Message{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "c1", Name: "sub", Arguments: json.RawMessage(`{"task":"slow"}`)}}},
+			StopReason: StopToolCall,
+		}},
+		stubText("parent done after sub timeout"),
+	)
+	parent, err := New(
+		WithName("parent"),
+		WithProvider(parentProv),
+		WithTools(child.AsTool("sub", "slow sub-agent")),
+		WithToolTimeout(20*time.Millisecond),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var gotEnd bool
+	for ev, err := range parent.Stream(context.Background(), "", "go") {
+		if err != nil {
+			t.Fatalf("unexpected stream error: %v", err)
+		}
+		if ev.Type == EventRunEnd {
+			gotEnd = true
+		}
+	}
+	if !gotEnd {
+		t.Fatal("expected parent Stream to reach EventRunEnd")
+	}
+
+	// Now let the timed-out sub-agent unwind after parent's Stream channel is closed.
+	close(unblockChild)
+	<-childDone
+}
+
+func TestDeferredFinalizeAndHookPanicIsolation(t *testing.T) {
+	baseErr := errors.New("upstream failed")
+	var secondRunEndCalled bool
+	var stopFailure2Called bool
+
+	a, err := New(
+		WithProvider(newStubProvider(stubStep{err: baseErr})),
+		WithHooks(
+			Hooks{
+				OnEvent: func(_ context.Context, ev Event) {
+					if ev.Type == EventTurnEnd {
+						panic("finalize event boom")
+					}
+				},
+				OnStopFailure: func(context.Context, *RunContext, error) {
+					panic("stop failure boom")
+				},
+				OnRunEnd: func(context.Context, *RunContext, error) {
+					panic("run end 1 boom")
+				},
+			},
+			Hooks{
+				OnStopFailure: func(context.Context, *RunContext, error) {
+					stopFailure2Called = true
+				},
+				OnRunEnd: func(context.Context, *RunContext, error) {
+					secondRunEndCalled = true
+				},
+			},
+		),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, runErr := a.Run(context.Background(), "", "hi")
+	if !errors.Is(runErr, baseErr) {
+		t.Fatalf("expected original error to be preserved, got %v", runErr)
+	}
+	if !strings.Contains(runErr.Error(), "hook panic recovered") {
+		t.Fatalf("expected hook panic recovered in joined error, got %v", runErr)
+	}
+	if res == nil || res.StopReason != StopError {
+		t.Fatalf("expected StopError result, got %+v", res)
+	}
+	if !stopFailure2Called || !secondRunEndCalled {
+		t.Fatalf("expected subsequent hooks to still run: stopFailure2=%v runEnd2=%v", stopFailure2Called, secondRunEndCalled)
+	}
+}
+
+func TestConcurrentSubagentsTotalTokenBudgetAtomic(t *testing.T) {
+	started := make(chan struct{}, 4)
+	release := make(chan struct{})
+	var modelCalls atomic.Int32
+
+	childProv := &stubProvider{
+		fn: func(ctx context.Context, _ *Request) (*Response, error) {
+			modelCalls.Add(1)
+			started <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return &Response{
+				Message:    AssistantText("done"),
+				StopReason: StopEnd,
+				Usage:      Usage{InputTokens: 60, OutputTokens: 20},
+			}, nil
+		},
+	}
+	child, err := New(WithName("worker"), WithProvider(childProv))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Each child task is ~400 bytes => ~104 estimated tokens.
+	bigTask := strings.Repeat("x", 400)
+	argJSON, _ := json.Marshal(map[string]string{"task": bigTask})
+	parentProv := newStubProvider(
+		stubStep{resp: &Response{
+			Message: Message{
+				Role: RoleAssistant,
+				ToolCalls: []ToolCall{
+					{ID: "1", Name: "work", Arguments: argJSON},
+					{ID: "2", Name: "work", Arguments: argJSON},
+					{ID: "3", Name: "work", Arguments: argJSON},
+					{ID: "4", Name: "work", Arguments: argJSON},
+				},
+			},
+			StopReason: StopToolCall,
+		}},
+		stubText("finished"),
+	)
+	parent, err := New(
+		WithName("parent"),
+		WithProvider(parentProv),
+		WithTools(child.AsTool("work", "worker")),
+		WithMaxParallelTools(4),
+		// Parent turn 1 uses ~15 tokens; allow only 1 child (~104 est tokens) in flight at a time under 150 total.
+		WithBudget(BudgetLimits{MaxTotalTokens: 150}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	go func() {
+		<-started
+		// Give sibling goroutines a brief chance to hit reserveModelCall while #1 is in flight.
+		time.Sleep(25 * time.Millisecond)
+		close(release)
+	}()
+
+	_, runErr := parent.Run(context.Background(), "", "go")
+	if !errors.Is(runErr, ErrBudgetExceeded) {
+		t.Fatalf("expected ErrBudgetExceeded, got %v", runErr)
+	}
+	if calls := modelCalls.Load(); calls != 1 {
+		t.Fatalf("expected atomic in-flight token reservation to permit at most 1 child model call, got %d", calls)
 	}
 }

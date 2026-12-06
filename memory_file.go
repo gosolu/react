@@ -2,7 +2,6 @@ package react
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -177,18 +176,43 @@ func (s *FileStore) atomicWrite(sessionID string, msgs []Message) error {
 		return fmt.Errorf("react: failed to marshal session: %w", err)
 	}
 
-	var randSuffix [4]byte
-	_, _ = rand.Read(randSuffix[:])
-	tmpPath := filepath.Join(s.dir, fmt.Sprintf("%s.tmp.%s", s.fileKey(sessionID), hex.EncodeToString(randSuffix[:])))
+	f, err := os.CreateTemp(s.dir, s.fileKey(sessionID)+".tmp.*")
+	if err != nil {
+		return fmt.Errorf("react: failed to create temp file: %w", err)
+	}
+	tmpPath := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-	if err := os.WriteFile(tmpPath, data, 0o600); err != nil {
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("react: failed to set temp file permissions: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		_ = f.Close()
 		return fmt.Errorf("react: failed to write temp file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("react: failed to sync temp file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("react: failed to close temp file: %w", err)
 	}
 
 	targetPath := s.filePath(sessionID)
 	if err := os.Rename(tmpPath, targetPath); err != nil {
-		_ = os.Remove(tmpPath)
 		return fmt.Errorf("react: failed to commit session file: %w", err)
+	}
+	cleanup = false
+
+	if dirFile, err := os.Open(s.dir); err == nil {
+		_ = dirFile.Sync()
+		_ = dirFile.Close()
 	}
 	return nil
 }

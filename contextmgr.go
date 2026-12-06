@@ -112,7 +112,26 @@ func window(system string, msgs []Message, budget int, est TokenEstimator) []Mes
 		start++
 	}
 	for start < keep && msgs[us[start].start].Role != RoleUser {
+		total -= us[start].tokens
 		start++
+	}
+	// If the latest user turn itself has multiple tool-calling units and still
+	// exceeds avail, preserve the user message and newest unit while dropping
+	// oldest intermediate tool units.
+	if total > avail && start == keep && keep+1 < len(us)-1 {
+		midStart := keep + 1
+		for total > avail && midStart < len(us)-1 {
+			total -= us[midStart].tokens
+			midStart++
+		}
+		if midStart > keep+1 {
+			head := msgs[us[keep].start:us[keep].end]
+			tail := msgs[us[midStart].start:]
+			out := make([]Message, 0, len(head)+len(tail))
+			out = append(out, head...)
+			out = append(out, tail...)
+			return out
+		}
 	}
 	return msgs[us[start].start:]
 }
