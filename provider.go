@@ -3,7 +3,21 @@ package react
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"iter"
+)
+
+// Provider error sentinels for typed error classification via errors.Is.
+var (
+	// ErrContextOverflow indicates the provider rejected the request because
+	// the prompt exceeded the model's context window.
+	ErrContextOverflow = errors.New("provider: context length exceeded")
+	// ErrRateLimited indicates the provider rejected the request due to rate
+	// limiting (e.g. HTTP 429).
+	ErrRateLimited = errors.New("provider: rate limited")
+	// ErrProviderOverloaded indicates temporary upstream capacity exhaustion
+	// (e.g. HTTP 503/529).
+	ErrProviderOverloaded = errors.New("provider: overloaded")
 )
 
 // StopReason explains why the model or agent stopped generating.
@@ -21,6 +35,7 @@ const (
 	StopBudgetExceeded StopReason = "budget_exceeded" // A BudgetLimits limit was hit
 	StopTimeout        StopReason = "timeout"         // A per-call model timeout expired
 	StopCanceled       StopReason = "canceled"        // The caller's context was canceled or expired
+	StopLoopDetected   StopReason = "loop_detected"   // The doom-loop detector halted a stuck run
 	StopError          StopReason = "error"           // The run failed for another reason
 )
 

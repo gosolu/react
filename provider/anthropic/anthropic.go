@@ -94,10 +94,11 @@ func (p *Provider) Generate(ctx context.Context, req *react.Request) (*react.Res
 		return nil, fmt.Errorf("anthropic: decode response: %w", err)
 	}
 	if msgResp.Error != nil && msgResp.Error.Message != "" {
+		raw := msgResp.Error.Message + " " + msgResp.Error.Type
 		if msgResp.Error.Type != "" {
-			return nil, fmt.Errorf("anthropic: api error: %s (%s)", msgResp.Error.Message, msgResp.Error.Type)
+			return nil, provider.WrapClassifiedError(fmt.Errorf("anthropic: api error: %s (%s)", msgResp.Error.Message, msgResp.Error.Type), 0, raw)
 		}
-		return nil, fmt.Errorf("anthropic: api error: %s", msgResp.Error.Message)
+		return nil, provider.WrapClassifiedError(fmt.Errorf("anthropic: api error: %s", msgResp.Error.Message), 0, raw)
 	}
 	if msgResp.Type == "error" {
 		return nil, fmt.Errorf("anthropic: api error response")

@@ -11,40 +11,43 @@ import (
 type Option func(*config)
 
 type config struct {
-	name                string
-	provider            Provider
-	model               string
-	system              string
-	promptSections      []PromptSection
-	contextSources      []ContextSource
-	dynamicSkillCatalog bool
-	toolOrder           []string
-	prefixStabilityCB   PrefixStabilityCallback
-	tools               []Tool
-	middleware          []ToolMiddleware
-	skillSources        []SkillSource
-	plugins             []Plugin
-	pluginConfig        map[string]any
-	hooks               HookChain
-	store               Store
-	ctxManager          ContextManager
-	contextBudget       int
-	policy              PermissionPolicy
-	approver            PermissionApprover
-	maxTurns            int
-	maxParallel         int
-	toolTimeout         time.Duration
-	modelTimeout        time.Duration
-	budget              BudgetLimits
-	maxTokens           int
-	temperature         *float64
-	reasoningEffort     ReasoningEffort
-	maxDepth            int
-	strictSkills        bool
-	maxToolOutput       int
-	persistCompaction   bool
-	responseFormat      *ResponseFormat
-	extra               map[string]any
+	name                   string
+	provider               Provider
+	model                  string
+	system                 string
+	promptSections         []PromptSection
+	contextSources         []ContextSource
+	dynamicSkillCatalog    bool
+	toolOrder              []string
+	prefixStabilityCB      PrefixStabilityCallback
+	tools                  []Tool
+	middleware             []ToolMiddleware
+	skillSources           []SkillSource
+	plugins                []Plugin
+	pluginConfig           map[string]any
+	hooks                  HookChain
+	store                  Store
+	ctxManager             ContextManager
+	contextBudget          int
+	policy                 PermissionPolicy
+	approver               PermissionApprover
+	maxTurns               int
+	maxParallel            int
+	toolTimeout            time.Duration
+	modelTimeout           time.Duration
+	budget                 BudgetLimits
+	maxTokens              int
+	temperature            *float64
+	reasoningEffort        ReasoningEffort
+	maxDepth               int
+	strictSkills           bool
+	maxToolOutput          int
+	persistCompaction      bool
+	overflowRecovery       *OverflowRecoveryConfig
+	maxLengthContinuations int
+	loopDetector           *LoopDetectorConfig
+	responseFormat         *ResponseFormat
+	extra                  map[string]any
 }
 
 // WithName sets the agent name (shown in events; default "agent").
@@ -202,6 +205,33 @@ func WithMaxToolOutput(bytes int) Option { return func(c *config) { c.maxToolOut
 
 // WithPersistCompaction enables saving compacted history back to Store when Fit shrinks the history.
 func WithPersistCompaction() Option { return func(c *config) { c.persistCompaction = true } }
+
+// WithOverflowRecovery enables reactive context-overflow auto-recovery when a
+// provider rejects a request with ErrContextOverflow. Zero fields in cfg use
+// DefaultOverflowRecoveryConfig defaults.
+func WithOverflowRecovery(cfg OverflowRecoveryConfig) Option {
+	return func(c *config) {
+		cp := cfg
+		c.overflowRecovery = &cp
+	}
+}
+
+// WithAutoContinueOnLength automatically prompts the model to continue when a
+// non-tool response is truncated with StopLength, up to maxContinuations
+// consecutive times. Zero disables auto-continuation.
+func WithAutoContinueOnLength(maxContinuations int) Option {
+	return func(c *config) { c.maxLengthContinuations = maxContinuations }
+}
+
+// WithLoopDetector enables doom-loop detection for repeated failing, identical,
+// or oscillating tool call batches. Zero fields in cfg use
+// DefaultLoopDetectorConfig defaults.
+func WithLoopDetector(cfg LoopDetectorConfig) Option {
+	return func(c *config) {
+		cp := cfg
+		c.loopDetector = &cp
+	}
+}
 
 // WithResponseFormat sets the default structured output format for the agent.
 func WithResponseFormat(rf ResponseFormat) Option {

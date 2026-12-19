@@ -289,10 +289,11 @@ func ParseResponsesResponse(r io.Reader) (*react.Response, error) {
 		return nil, fmt.Errorf("responses: decode response: %w", err)
 	}
 	if env.Error != nil && env.Error.Message != "" {
+		raw := fmt.Sprintf("%s %v", env.Error.Message, env.Error.Code)
 		if env.Error.Code != nil && env.Error.Code != "" {
-			return nil, fmt.Errorf("responses: api error: %s (code %v)", env.Error.Message, env.Error.Code)
+			return nil, WrapClassifiedError(fmt.Errorf("responses: api error: %s (code %v)", env.Error.Message, env.Error.Code), 0, raw)
 		}
-		return nil, fmt.Errorf("responses: api error: %s", env.Error.Message)
+		return nil, WrapClassifiedError(fmt.Errorf("responses: api error: %s", env.Error.Message), 0, raw)
 	}
 	if env.Status == "failed" {
 		return nil, fmt.Errorf("responses: response failed")
@@ -415,7 +416,7 @@ func StreamResponsesEvents(ctx context.Context, events iter.Seq2[SSEEvent, error
 
 			switch eventType {
 			case "error", "response.failed":
-				yield(react.StreamEvent{}, fmt.Errorf("provider stream error: %s", sse.Data))
+				yield(react.StreamEvent{}, WrapClassifiedError(fmt.Errorf("provider stream error: %s", sse.Data), 0, sse.Data))
 				return
 
 			case "response.output_text.delta":

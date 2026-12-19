@@ -20,10 +20,23 @@ const (
 	EventApprovalRequested EventType = "approval_requested"
 	EventToolCallRewritten EventType = "tool_call_rewritten"
 	EventToolResult        EventType = "tool_result"
+	EventCompaction        EventType = "compaction"
 	EventTurnEnd           EventType = "turn_end"
 	EventRunEnd            EventType = "run_end"
 	EventError             EventType = "error"
 )
+
+// CompactionEvent describes a proactive or reactive context compaction.
+type CompactionEvent struct {
+	BeforeMessages int
+	AfterMessages  int
+	// Reactive is true when compaction was triggered to recover from
+	// ErrContextOverflow rather than proactive pre-turn budgeting.
+	Reactive bool
+	// Attempt is the 1-based retry attempt for reactive overflow recovery
+	// (0 for proactive compaction).
+	Attempt int
+}
 
 // Event is emitted during a run. Only the fields relevant to Type are set.
 type Event struct {
@@ -40,6 +53,7 @@ type Event struct {
 	ToolResult   *ToolResult      // ToolResult
 	Approval     *ApprovalRequest // ApprovalRequested
 	OriginalArgs json.RawMessage  // ToolCallRewritten
+	Compaction   *CompactionEvent // Compaction
 
 	Message *Message // MessageComplete
 	Usage   *Usage   // MessageComplete (per call), RunEnd (aggregate)

@@ -62,6 +62,129 @@ func (e *APIError) Retryable() bool {
 	return e.StatusCode == 429 || e.StatusCode >= 500
 }
 
+// Unwrap returns a classified react sentinel error (ErrContextOverflow,
+// ErrRateLimited, or ErrProviderOverloaded) when the HTTP status and body
+// match a known provider error class.
+func (e *APIError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return ClassifyError(e.StatusCode, e.Body)
+}
+
+type classifiedError struct {
+	err      error
+	sentinel error
+}
+
+func (e *classifiedError) Error() string   { return e.err.Error() }
+func (e *classifiedError) Unwrap() []error { return []error{e.err, e.sentinel} }
+
+// WrapClassifiedError attaches a classified react sentinel error to err when
+// statusCode or body matches a known provider failure class, while preserving
+// err's exact Error() string.
+func WrapClassifiedError(err error, statusCode int, body string) error {
+	if err == nil {
+		return nil
+	}
+	if sentinel := ClassifyError(statusCode, body); sentinel != nil {
+		return &classifiedError{err: err, sentinel: sentinel}
+	}
+	return err
+}
+
+// ClassifyError maps a provider HTTP status code and error body to a typed
+// react sentinel error (ErrContextOverflow, ErrRateLimited, or
+// ErrProviderOverloaded), or nil if no known class matches.
+func ClassifyError(statusCode int, body string) error {
+	lower := strings.ToLower(body)
+	if statusCode == 429 {
+		return react.ErrRateLimited
+	}
+	if statusCode == 529 || statusCode == 503 {
+		return react.ErrProviderOverloaded
+	}
+	if statusCode == 0 || statusCode == 400 || statusCode == 413 || statusCode == 422 {
+		if isContextOverflowBody(lower) {
+			return react.ErrContextOverflow
+		}
+	}
+	if statusCode == 0 || statusCode >= 500 {
+		if isOverloadedBody(lower) {
+			return react.ErrProviderOverloaded
+		}
+	}
+	if statusCode == 0 && isRateLimitedBody(lower) {
+		return react.ErrRateLimited
+	}
+	return nil
+}
+
+func isContextOverflowBody(lower string) bool {
+	if lower == "" {
+		return false
+	}
+	for _, pat := range []string{
+		"context_length_exceeded",
+		"context_window_exceeded",
+		"maximum context length",
+		"exceeds the context window",
+		"exceeds context window",
+		"prompt is too long",
+		"input is too long",
+		"input token count exceeds",
+		"exceeds the maximum number of tokens",
+		"exceeds maximum context",
+		"too many tokens",
+		"request_too_large",
+		"request too large",
+		"content_length_exceeded",
+		"prompt exceeds",
+		"token limit exceeded",
+	} {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRateLimitedBody(lower string) bool {
+	if lower == "" {
+		return false
+	}
+	for _, pat := range []string{
+		"rate_limit_exceeded",
+		"rate_limit_error",
+		"rate limit exceeded",
+		"too many requests",
+		"resource_exhausted",
+	} {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
+}
+
+func isOverloadedBody(lower string) bool {
+	if lower == "" {
+		return false
+	}
+	for _, pat := range []string{
+		"overloaded_error",
+		"server is overloaded",
+		"service unavailable",
+		"temporarily overloaded",
+		"model is overloaded",
+	} {
+		if strings.Contains(lower, pat) {
+			return true
+		}
+	}
+	return false
+}
+
 // Client defines the remote request methods required by model providers.
 type Client interface {
 	// Post sends a JSON POST request and returns the response body stream.

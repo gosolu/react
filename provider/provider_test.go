@@ -371,3 +371,110 @@ func TestBackoffOverflowRetryAfterAndCanonicalHeaders(t *testing.T) {
 		t.Fatalf("DecodeJSONBody failed: %v %+v", err, dst)
 	}
 }
+
+func TestAPIErrorClassification(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   error
+	}{
+		{
+			name:   "openai context_length_exceeded",
+			status: 400,
+			body:   `{"error":{"message":"This model's maximum context length is 128000 tokens.","code":"context_length_exceeded"}}`,
+			want:   react.ErrContextOverflow,
+		},
+		{
+			name:   "anthropic prompt is too long",
+			status: 400,
+			body:   `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 210000 tokens > 200000 maximum"}}`,
+			want:   react.ErrContextOverflow,
+		},
+		{
+			name:   "gemini input token count exceeds",
+			status: 400,
+			body:   `{"error":{"code":400,"message":"The input token count exceeds the maximum number of tokens allowed (1048576)."}}`,
+			want:   react.ErrContextOverflow,
+		},
+		{
+			name:   "http 413 request too large",
+			status: 413,
+			body:   `{"error":{"type":"request_too_large","message":"Request exceeds maximum size"}}`,
+			want:   react.ErrContextOverflow,
+		},
+		{
+			name:   "rate limit 429",
+			status: 429,
+			body:   `{"error":{"message":"Rate limit reached"}}`,
+			want:   react.ErrRateLimited,
+		},
+		{
+			name:   "anthropic overloaded 529",
+			status: 529,
+			body:   `{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`,
+			want:   react.ErrProviderOverloaded,
+		},
+		{
+			name:   "service unavailable 503",
+			status: 503,
+			body:   `service unavailable`,
+			want:   react.ErrProviderOverloaded,
+		},
+		{
+			name:   "ordinary 400 invalid argument",
+			status: 400,
+			body:   `{"error":{"message":"invalid model name"}}`,
+			want:   nil,
+		},
+		{
+			name:   "401 unauthorized not misclassified",
+			status: 401,
+			body:   `{"error":{"message":"invalid api key"}}`,
+			want:   nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			apiErr := &APIError{Provider: "test", StatusCode: tc.status, Body: tc.body}
+			if tc.want == nil {
+				if errors.Is(apiErr, react.ErrContextOverflow) || errors.Is(apiErr, react.ErrRateLimited) || errors.Is(apiErr, react.ErrProviderOverloaded) {
+					t.Fatalf("expected unclassified error, got unwrap=%v", apiErr.Unwrap())
+				}
+				return
+			}
+			if !errors.Is(apiErr, tc.want) {
+				t.Fatalf("expected errors.Is(apiErr, %v) to be true (status=%d body=%s)", tc.want, tc.status, tc.body)
+			}
+		})
+	}
+
+	t.Run("SSE inline error classification preserves message", func(t *testing.T) {
+		sse := SSEEvent{
+			Event: "error",
+			Data:  `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long"}}`,
+		}
+		err := CheckSSEError(sse, "anthropic stream error")
+		if err == nil {
+			t.Fatal("expected SSE error")
+		}
+		if !errors.Is(err, react.ErrContextOverflow) {
+			t.Fatalf("expected ErrContextOverflow from SSE error, got %v", err)
+		}
+		if !strings.Contains(err.Error(), "anthropic stream error: prompt is too long") {
+			t.Fatalf("unexpected error string: %q", err.Error())
+		}
+	})
+
+	t.Run("inline JSON error classification in chat completions and responses", func(t *testing.T) {
+		_, err := ParseChatCompletionsResponse(strings.NewReader(`{"error":{"message":"This model's maximum context length is 8192 tokens.","type":"invalid_request_error"}}`))
+		if !errors.Is(err, react.ErrContextOverflow) {
+			t.Fatalf("expected ErrContextOverflow from chat completions, got %v", err)
+		}
+		_, err = ParseResponsesResponse(strings.NewReader(`{"error":{"message":"Your input exceeds the context window of this model.","code":"context_length_exceeded"}}`))
+		if !errors.Is(err, react.ErrContextOverflow) {
+			t.Fatalf("expected ErrContextOverflow from responses, got %v", err)
+		}
+	})
+}

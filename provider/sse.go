@@ -91,7 +91,7 @@ func CheckSSEError(sse SSEEvent, prefix string) error {
 		if len(payload.Error) > 0 {
 			var errStr string
 			if json.Unmarshal(payload.Error, &errStr) == nil && errStr != "" {
-				return fmt.Errorf("%s: %s", prefix, errStr)
+				return WrapClassifiedError(fmt.Errorf("%s: %s", prefix, errStr), 0, sse.Data)
 			}
 			var errObj struct {
 				Message string `json:"message"`
@@ -100,29 +100,29 @@ func CheckSSEError(sse SSEEvent, prefix string) error {
 			}
 			if json.Unmarshal(payload.Error, &errObj) == nil && errObj.Message != "" {
 				if errObj.Type != "" {
-					return fmt.Errorf("%s: %s (%s)", prefix, errObj.Message, errObj.Type)
+					return WrapClassifiedError(fmt.Errorf("%s: %s (%s)", prefix, errObj.Message, errObj.Type), 0, sse.Data)
 				}
 				if errObj.Code != nil && errObj.Code != "" && errObj.Code != float64(0) {
-					return fmt.Errorf("%s: %s (code %v)", prefix, errObj.Message, errObj.Code)
+					return WrapClassifiedError(fmt.Errorf("%s: %s (code %v)", prefix, errObj.Message, errObj.Code), 0, sse.Data)
 				}
-				return fmt.Errorf("%s: %s", prefix, errObj.Message)
+				return WrapClassifiedError(fmt.Errorf("%s: %s", prefix, errObj.Message), 0, sse.Data)
 			}
 		}
 		if len(payload.Errors) > 0 && payload.Errors[0].Message != "" {
 			if c := payload.Errors[0].Code; c != nil && c != "" && c != float64(0) {
-				return fmt.Errorf("%s: %s (code %v)", prefix, payload.Errors[0].Message, c)
+				return WrapClassifiedError(fmt.Errorf("%s: %s (code %v)", prefix, payload.Errors[0].Message, c), 0, sse.Data)
 			}
-			return fmt.Errorf("%s: %s", prefix, payload.Errors[0].Message)
+			return WrapClassifiedError(fmt.Errorf("%s: %s", prefix, payload.Errors[0].Message), 0, sse.Data)
 		}
 		if payload.Response != nil && payload.Response.Error != nil && payload.Response.Error.Message != "" {
-			return fmt.Errorf("%s: %s", prefix, payload.Response.Error.Message)
+			return WrapClassifiedError(fmt.Errorf("%s: %s", prefix, payload.Response.Error.Message), 0, sse.Data)
 		}
 		if payload.Type == "error" {
-			return fmt.Errorf("%s: %s", prefix, sse.Data)
+			return WrapClassifiedError(fmt.Errorf("%s: %s", prefix, sse.Data), 0, sse.Data)
 		}
 	}
 	if sse.Event == "error" {
-		return fmt.Errorf("%s: %s", prefix, sse.Data)
+		return WrapClassifiedError(fmt.Errorf("%s: %s", prefix, sse.Data), 0, sse.Data)
 	}
 	return nil
 }

@@ -3,6 +3,7 @@ package react
 import (
 	"context"
 	"fmt"
+	"math"
 	"unicode/utf8"
 
 	"github.com/gosolu/react/pkg/utf8util"
@@ -42,13 +43,10 @@ func (p ToolResultPruner) FitPrompt(ctx context.Context, in PromptFitInput) ([]M
 	if in.Budget <= 0 || len(in.Msgs) == 0 {
 		return in.Msgs, false, nil
 	}
-	avail := in.Budget - EstimateText(in.System) - estimateToolsTokens(in.Tools)
-	us := splitUnits(in.Msgs, est)
-	total := 0
-	for _, u := range us {
-		total += u.tokens
-	}
-	if total <= avail {
+	cal := calibratePrompt(in, est)
+	avail := cal.avail
+	us := cal.units
+	if cal.total <= avail {
 		return in.Msgs, false, nil
 	}
 
@@ -97,10 +95,11 @@ func (p ToolResultPruner) FitPrompt(ctx context.Context, in PromptFitInput) ([]M
 		}
 	}
 
-	newTotal := 0
+	newHeur := 0
 	for _, m := range out {
-		newTotal += est(m)
+		newHeur += est(m)
 	}
+	newTotal := int(math.Round(float64(newHeur) * cal.scale))
 	if newTotal <= avail || p.Fallback == nil {
 		if !pruned {
 			return in.Msgs, false, nil
@@ -111,6 +110,12 @@ func (p ToolResultPruner) FitPrompt(ctx context.Context, in PromptFitInput) ([]M
 	fbIn := in
 	if pruned {
 		fbIn.Msgs = out
+		// Re-anchor fallback calibration to the pruned message size rather than
+		// the stale pre-prune token count.
+		if in.KnownPrefixTokens > 0 {
+			fbIn.KnownPrefixTokens = newTotal + (in.Budget - avail)
+			fbIn.KnownPrefixMsgs = len(out)
+		}
 	}
 	fbOut, fbCompacted, err := fitPrompt(ctx, p.Fallback, fbIn)
 	if err != nil {

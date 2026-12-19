@@ -4,6 +4,7 @@ package react
 
 import (
 	"context"
+	"math"
 	"slices"
 )
 
@@ -24,6 +25,12 @@ type PromptFitInput struct {
 	Tools  []ToolSpec
 	Msgs   []Message
 	Budget int
+
+	// KnownPrefixTokens is the provider-reported prompt token count (inclusive
+	// of system, tools, and cached tokens) for the first KnownPrefixMsgs
+	// messages of Msgs. Zero disables actual-token calibration.
+	KnownPrefixTokens int
+	KnownPrefixMsgs   int
 }
 
 // RequestContextManager is optionally implemented by ContextManagers that
@@ -133,40 +140,125 @@ type ContextWindow struct {
 
 // Fit implements ContextManager.
 func (w ContextWindow) Fit(_ context.Context, system string, msgs []Message, budget int) ([]Message, error) {
-	out, _ := windowWithTarget(system, nil, msgs, budget, w.TargetRatio, estimator(w.Estimator))
+	out, _ := windowWithTarget(PromptFitInput{System: system, Msgs: msgs, Budget: budget}, w.TargetRatio, estimator(w.Estimator))
 	return out, nil
 }
 
 // FitPrompt implements RequestContextManager.
 func (w ContextWindow) FitPrompt(_ context.Context, in PromptFitInput) ([]Message, bool, error) {
-	out, compacted := windowWithTarget(in.System, in.Tools, in.Msgs, in.Budget, w.TargetRatio, estimator(w.Estimator))
+	out, compacted := windowWithTarget(in, w.TargetRatio, estimator(w.Estimator))
 	return out, compacted, nil
 }
 
-func windowWithTarget(system string, tools []ToolSpec, msgs []Message, budget int, targetRatio float64, est TokenEstimator) ([]Message, bool) {
-	if budget <= 0 || len(msgs) == 0 {
-		return msgs, false
+// promptUsageTokens returns total prompt tokens reported by a provider,
+// normalizing both inclusive (OpenAI/DeepSeek/Gemini) and exclusive
+// (Anthropic) cache token accounting.
+func promptUsageTokens(u Usage) int {
+	total := u.InputTokens
+	if total < u.CacheReadTokens+u.CacheWriteTokens {
+		total = u.InputTokens + u.CacheReadTokens + u.CacheWriteTokens
 	}
-	avail := budget - EstimateText(system) - estimateToolsTokens(tools)
-	us := splitUnits(msgs, est)
-	total := 0
+	return total
+}
+
+type calibratedPrompt struct {
+	avail int
+	total int
+	scale float64
+	units []unit
+}
+
+// calibratePrompt builds message units and available/total token counts,
+// anchoring to KnownPrefixTokens when present so compaction tracks real
+// provider tokenization instead of drifting on heuristic byte ratios.
+func calibratePrompt(in PromptFitInput, est TokenEstimator) calibratedPrompt {
+	us := splitUnits(in.Msgs, est)
+	overhead := EstimateText(in.System) + estimateToolsTokens(in.Tools)
+
+	heurAllMsgs := 0
 	for _, u := range us {
-		total += u.tokens
+		heurAllMsgs += u.tokens
 	}
+
+	if in.KnownPrefixTokens <= 0 || in.KnownPrefixMsgs <= 0 || in.KnownPrefixMsgs > len(in.Msgs) {
+		return calibratedPrompt{
+			avail: in.Budget - overhead,
+			total: heurAllMsgs,
+			scale: 1.0,
+			units: us,
+		}
+	}
+
+	heurPrefixMsgs := 0
+	for i := range in.KnownPrefixMsgs {
+		heurPrefixMsgs += est(in.Msgs[i])
+	}
+	heurDelta := heurAllMsgs - heurPrefixMsgs
+	heurPrefix := overhead + heurPrefixMsgs
+
+	deltaScale := 1.0
+	if heurPrefix > 0 {
+		deltaScale = float64(in.KnownPrefixTokens) / float64(heurPrefix)
+		if deltaScale < 0.5 {
+			deltaScale = 0.5
+		} else if deltaScale > 4.0 {
+			deltaScale = 4.0
+		}
+	}
+
+	calibratedPromptTotal := in.KnownPrefixTokens + int(math.Round(float64(heurDelta)*deltaScale))
+	scaledOverhead := int(math.Round(float64(overhead) * deltaScale))
+	if scaledOverhead > in.KnownPrefixTokens {
+		scaledOverhead = in.KnownPrefixTokens
+	}
+	calibratedMsgTokens := max(0, calibratedPromptTotal-scaledOverhead)
+
+	msgScale := deltaScale
+	if heurAllMsgs > 0 {
+		msgScale = float64(calibratedMsgTokens) / float64(heurAllMsgs)
+	}
+
+	total := 0
+	for i := range us {
+		if us[i].tokens > 0 {
+			us[i].tokens = max(1, int(math.Round(float64(us[i].tokens)*msgScale)))
+		}
+		total += us[i].tokens
+	}
+	if calibratedMsgTokens > total {
+		total = calibratedMsgTokens
+	}
+
+	return calibratedPrompt{
+		avail: in.Budget - scaledOverhead,
+		total: total,
+		scale: msgScale,
+		units: us,
+	}
+}
+
+func windowWithTarget(in PromptFitInput, targetRatio float64, est TokenEstimator) ([]Message, bool) {
+	if in.Budget <= 0 || len(in.Msgs) == 0 {
+		return in.Msgs, false
+	}
+	cal := calibratePrompt(in, est)
+	avail := cal.avail
+	us := cal.units
+	total := cal.total
 	if total <= avail {
-		return msgs, false
+		return in.Msgs, false
 	}
 	target := avail
 	if targetRatio > 0 && targetRatio < 1 && avail > 0 {
 		target = int(targetRatio * float64(avail))
 	}
-	keep := lastUserUnit(msgs, us)
+	keep := lastUserUnit(in.Msgs, us)
 	start := 0
 	for total > target && start < keep {
 		total -= us[start].tokens
 		start++
 	}
-	for start < keep && msgs[us[start].start].Role != RoleUser {
+	for start < keep && in.Msgs[us[start].start].Role != RoleUser {
 		total -= us[start].tokens
 		start++
 	}
@@ -180,14 +272,14 @@ func windowWithTarget(system string, tools []ToolSpec, msgs []Message, budget in
 			midStart++
 		}
 		if midStart > keep+1 {
-			head := msgs[us[keep].start:us[keep].end]
-			tail := msgs[us[midStart].start:]
+			head := in.Msgs[us[keep].start:us[keep].end]
+			tail := in.Msgs[us[midStart].start:]
 			out := make([]Message, 0, len(head)+len(tail))
 			out = append(out, head...)
 			out = append(out, tail...)
 			return out, true
 		}
 	}
-	out := msgs[us[start].start:]
-	return out, len(out) < len(msgs)
+	out := in.Msgs[us[start].start:]
+	return out, len(out) < len(in.Msgs)
 }

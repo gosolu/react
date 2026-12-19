@@ -299,9 +299,20 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		specs = append(specs, runSpecs...)
 	}
 
-	var pTracker prefixTracker
+	var (
+		pTracker            prefixTracker
+		lastPromptTokens    int
+		lastPromptMsgCount  int
+		lengthContinuations int
+		lengthAcc           strings.Builder
+		detector            *loopDetector
+	)
+	if a.cfg.loopDetector != nil {
+		detector = newLoopDetector(*a.cfg.loopDetector)
+	}
 	emit(Event{Type: EventRunStart})
 
+turnLoop:
 	for turn := 1; ; turn++ {
 		if turn > a.cfg.maxTurns {
 			result.StopReason = StopMaxTurns
@@ -321,13 +332,16 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			break
 		}
 
-		a.hooks.PreCompact(ctx, rc, len(history))
+		beforeCompact := len(history)
+		a.hooks.PreCompact(ctx, rc, beforeCompact)
 		msgs, compacted, ferr := fitPrompt(ctx, a.cfg.ctxManager, PromptFitInput{
-			Model:  model,
-			System: effectiveSystem,
-			Tools:  specs,
-			Msgs:   history,
-			Budget: a.cfg.contextBudget,
+			Model:             model,
+			System:            effectiveSystem,
+			Tools:             specs,
+			Msgs:              history,
+			Budget:            a.cfg.contextBudget,
+			KnownPrefixTokens: lastPromptTokens,
+			KnownPrefixMsgs:   lastPromptMsgCount,
 		})
 		if ferr != nil {
 			if errors.Is(ferr, ErrBudgetExceeded) {
@@ -335,19 +349,30 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			}
 			return result, fmt.Errorf("agent: context manager: %w", ferr)
 		}
-		a.hooks.PostCompact(ctx, rc, len(history), len(msgs))
+		a.hooks.PostCompact(ctx, rc, beforeCompact, len(msgs))
 
 		if compacted {
 			// Always update working history so subsequent turns in this run
 			// append onto the compacted prefix rather than re-compacting every turn.
 			history = slices.Clone(msgs)
+			lastPromptTokens = 0
+			lastPromptMsgCount = 0
 			promptState.resetAfterCompaction()
 			if a.cfg.persistCompaction && sessionID != "" {
-				if err := a.cfg.store.Replace(context.WithoutCancel(ctx), sessionID, history); err != nil {
-					return result, fmt.Errorf("agent: persist compaction: %w", err)
+				if perr := a.cfg.store.Replace(context.WithoutCancel(ctx), sessionID, history); perr != nil {
+					return result, fmt.Errorf("agent: persist compaction: %w", perr)
 				}
 				pending = nil
 			}
+			emit(Event{
+				Type: EventCompaction,
+				Compaction: &CompactionEvent{
+					BeforeMessages: beforeCompact,
+					AfterMessages:  len(history),
+					Reactive:       false,
+					Attempt:        0,
+				},
+			})
 		}
 
 		reminderMsg, hasReminder, remErr := collectTailReminders(ctx, rc, promptState, a.contextSources)
@@ -377,51 +402,135 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			maps.Copy(extra, a.cfg.extra)
 			maps.Copy(extra, rcfg.extra)
 		}
-		req := &Request{
-			Model:           model,
-			System:          effectiveSystem,
-			Messages:        CloneMessages(msgs),
-			Tools:           cloneToolSpecs(specs),
-			MaxTokens:       a.cfg.maxTokens,
-			Temperature:     a.cfg.temperature,
-			ReasoningEffort: reasoningEffort,
-			ResponseFormat:  respFmt,
-			Extra:           extra,
+
+		var (
+			req             *Request
+			resp            *Response
+			merr            error
+			modelDuration   time.Duration
+			modelTimedOut   bool
+			budgetHit       BudgetLimit
+			overflowAttempt int
+			turnCompacted   = compacted
+		)
+		for {
+			req = &Request{
+				Model:           model,
+				System:          effectiveSystem,
+				Messages:        CloneMessages(msgs),
+				Tools:           cloneToolSpecs(specs),
+				MaxTokens:       a.cfg.maxTokens,
+				Temperature:     a.cfg.temperature,
+				ReasoningEffort: reasoningEffort,
+				ResponseFormat:  respFmt,
+				Extra:           maps.Clone(extra),
+			}
+			// A forced tool choice applies to the first turn only, otherwise the
+			// model could never produce a final answer.
+			if rcfg.toolChoice != "" && (turn == 1 || rcfg.toolChoice == ToolChoiceNone || rcfg.toolChoice == ToolChoiceAuto) {
+				req.ToolChoice = rcfg.toolChoice
+			}
+			if berr := a.hooks.BeforeModel(ctx, rc, req); berr != nil {
+				return result, berr
+			}
+			pTracker.check(ctx, rc, req, turnCompacted, a.cfg.prefixStabilityCB)
+			limit, modelRes := rb.reserveModelCall(estimateRequestTokens(req))
+			if limit != "" {
+				budgetHit = limit
+				break
+			}
+			activeModelRes = modelRes
+
+			modelStart := time.Now()
+			callCtx := ctx
+			var modelCancel context.CancelFunc
+			if a.cfg.modelTimeout > 0 {
+				callCtx, modelCancel = context.WithTimeout(ctx, a.cfg.modelTimeout)
+			}
+			resp, merr = a.callModel(callCtx, req, stream, emit)
+			modelTimedOut = a.cfg.modelTimeout > 0 && errors.Is(callCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+			if modelCancel != nil {
+				modelCancel()
+			}
+			modelDuration = time.Since(modelStart)
+			if merr == nil {
+				modelRes.Commit(resp.Usage)
+				activeModelRes = nil
+				break
+			}
+			modelRes.Release()
+			activeModelRes = nil
+
+			// Reactive context-overflow recovery: shrink history and retry.
+			if a.cfg.overflowRecovery != nil && errors.Is(merr, ErrContextOverflow) && ctx.Err() == nil && !rb.wallExpired() {
+				ovCfg := a.cfg.overflowRecovery.withDefaults()
+				if overflowAttempt < ovCfg.MaxRetries {
+					overflowAttempt++
+					beforeRecovery := len(history)
+					a.hooks.PreCompact(ctx, rc, beforeRecovery)
+					recovered, didShrink, recErr := emergencyCompact(ctx, a.cfg.ctxManager, ovCfg, PromptFitInput{
+						Model:             model,
+						System:            effectiveSystem,
+						Tools:             specs,
+						Msgs:              history,
+						Budget:            a.cfg.contextBudget,
+						KnownPrefixTokens: lastPromptTokens,
+						KnownPrefixMsgs:   lastPromptMsgCount,
+					})
+					if recErr != nil {
+						if errors.Is(recErr, ErrBudgetExceeded) {
+							result.StopReason = StopBudgetExceeded
+						}
+						return result, fmt.Errorf("agent: overflow recovery: %w", recErr)
+					}
+					a.hooks.PostCompact(ctx, rc, beforeRecovery, len(recovered))
+					if didShrink {
+						history = slices.Clone(recovered)
+						msgs = history
+						lastPromptTokens = 0
+						lastPromptMsgCount = 0
+						promptState.resetAfterCompaction()
+						if a.cfg.persistCompaction && sessionID != "" {
+							if perr := a.cfg.store.Replace(context.WithoutCancel(ctx), sessionID, history); perr != nil {
+								return result, fmt.Errorf("agent: persist compaction: %w", perr)
+							}
+							pending = nil
+						}
+						emit(Event{
+							Type: EventCompaction,
+							Compaction: &CompactionEvent{
+								BeforeMessages: beforeRecovery,
+								AfterMessages:  len(history),
+								Reactive:       true,
+								Attempt:        overflowAttempt,
+							},
+						})
+						remMsg, hasRem, remErr := collectTailReminders(ctx, rc, promptState, a.contextSources)
+						if remErr != nil {
+							return result, remErr
+						}
+						if hasRem {
+							history = append(history, remMsg)
+							pending = append(pending, remMsg)
+							result.Messages = append(result.Messages, remMsg)
+							msgs = append(slices.Clone(msgs), remMsg)
+						}
+						turnCompacted = true
+						continue
+					}
+				}
+			}
+			break
 		}
-		// A forced tool choice applies to the first turn only, otherwise the
-		// model could never produce a final answer.
-		if rcfg.toolChoice != "" && (turn == 1 || rcfg.toolChoice == ToolChoiceNone || rcfg.toolChoice == ToolChoiceAuto) {
-			req.ToolChoice = rcfg.toolChoice
-		}
-		if err := a.hooks.BeforeModel(ctx, rc, req); err != nil {
-			return result, err
-		}
-		pTracker.check(ctx, rc, req, compacted, a.cfg.prefixStabilityCB)
-		limit, modelRes := rb.reserveModelCall(estimateRequestTokens(req))
-		if limit != "" {
+
+		if budgetHit != "" {
 			result.StopReason = StopBudgetExceeded
-			err = budgetError(limit)
+			err = budgetError(budgetHit)
 			inTurn = false
 			emit(Event{Type: EventTurnEnd})
 			break
 		}
-		activeModelRes = modelRes
-
-		modelStart := time.Now()
-		callCtx := ctx
-		var modelCancel context.CancelFunc
-		if a.cfg.modelTimeout > 0 {
-			callCtx, modelCancel = context.WithTimeout(ctx, a.cfg.modelTimeout)
-		}
-		resp, merr := a.callModel(callCtx, req, stream, emit)
-		modelTimedOut := a.cfg.modelTimeout > 0 && errors.Is(callCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
-		if modelCancel != nil {
-			modelCancel()
-		}
-		modelDuration := time.Since(modelStart)
 		if merr != nil {
-			modelRes.Release()
-			activeModelRes = nil
 			if rb.wallExpired() {
 				result.StopReason = StopBudgetExceeded
 				err = budgetError(BudgetWallTime)
@@ -438,11 +547,14 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			}
 			return result, fmt.Errorf("agent: model call: %w", merr)
 		}
-		modelRes.Commit(resp.Usage)
-		activeModelRes = nil
+
+		if pt := promptUsageTokens(resp.Usage); pt > 0 && len(req.Messages) == len(history) {
+			lastPromptTokens = pt
+			lastPromptMsgCount = len(req.Messages)
+		}
 		result.Usage.Add(resp.Usage)
-		if err := a.hooks.AfterModel(ctx, rc, resp); err != nil {
-			return result, err
+		if aerr := a.hooks.AfterModel(ctx, rc, resp); aerr != nil {
+			return result, aerr
 		}
 
 		msg := resp.Message
@@ -465,7 +577,11 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		usage := resp.Usage
 		emit(Event{Type: EventMessageComplete, Message: &msg, Usage: &usage, Duration: modelDuration})
 		if t := msg.Text(); t != "" {
-			result.Output = t
+			if lengthAcc.Len() > 0 {
+				result.Output = lengthAcc.String() + t
+			} else {
+				result.Output = t
+			}
 		}
 		if limit := rb.exceeded(); limit != "" {
 			if len(msg.ToolCalls) == 0 {
@@ -489,8 +605,27 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 		}
 
 		if len(msg.ToolCalls) == 0 {
-			result.Output = msg.Text()
-			stopDec, stopErr := a.hooks.BeforeStop(ctx, rc, msg.Text())
+			if resp.StopReason == StopLength && a.cfg.maxLengthContinuations > 0 && lengthContinuations < a.cfg.maxLengthContinuations {
+				lengthAcc.WriteString(msg.Text())
+				result.Output = lengthAcc.String()
+				lengthContinuations++
+				contMsg := UserText("<system-reminder>\nYour previous response was truncated because it reached the maximum output token limit. Continue seamlessly from where you stopped without repeating prior text.\n</system-reminder>")
+				history = append(history, contMsg)
+				pending = append(pending, contMsg)
+				result.Messages = append(result.Messages, contMsg)
+				inTurn = false
+				emit(Event{Type: EventTurnEnd})
+				continue
+			}
+			if lengthAcc.Len() > 0 {
+				lengthAcc.WriteString(msg.Text())
+				result.Output = lengthAcc.String()
+				lengthAcc.Reset()
+			} else {
+				result.Output = msg.Text()
+			}
+			lengthContinuations = 0
+			stopDec, stopErr := a.hooks.BeforeStop(ctx, rc, result.Output)
 			if stopErr != nil {
 				return result, stopErr
 			}
@@ -514,6 +649,9 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			emit(Event{Type: EventTurnEnd})
 			break
 		}
+
+		lengthContinuations = 0
+		lengthAcc.Reset()
 
 		for i := range msg.ToolCalls {
 			c := msg.ToolCalls[i]
@@ -539,18 +677,37 @@ func (a *Agent) execute(ctx context.Context, sessionID, input string, rcfg runCo
 			system:  effectiveSystem,
 			history: CloneMessages(history[:len(history)-1]),
 		})
-		toolMsgs, batchErr := a.runTools(toolCtx, rc, activeReg, msg.ToolCalls, emit)
+		toolMsgs, toolResults, batchErr := a.runTools(toolCtx, rc, activeReg, msg.ToolCalls, resp.StopReason == StopLength, emit)
 		history = append(history, toolMsgs...)
 		pending = append(pending, toolMsgs...)
 		result.Messages = append(result.Messages, toolMsgs...)
 		if err := flush(); err != nil {
 			return result, err
 		}
-		inTurn = false
-		emit(Event{Type: EventTurnEnd})
 		if batchErr != nil {
+			inTurn = false
+			emit(Event{Type: EventTurnEnd})
 			return result, batchErr
 		}
+		if detector != nil {
+			if verdict, reason := detector.observe(toolResults); verdict != loopNone {
+				switch verdict {
+				case loopWarn:
+					rc.AddContext(fmt.Sprintf(
+						"Loop detected (%s). Stop repeating the same tool call(s) and try a different approach, inspect the underlying cause, or explain why you cannot proceed.",
+						reason,
+					))
+				case loopStop:
+					result.StopReason = StopLoopDetected
+					err = fmt.Errorf("%w: %s", ErrLoopDetected, reason)
+					inTurn = false
+					emit(Event{Type: EventTurnEnd})
+					break turnLoop
+				}
+			}
+		}
+		inTurn = false
+		emit(Event{Type: EventTurnEnd})
 		if limit := rb.precheck(); limit != "" {
 			result.StopReason = StopBudgetExceeded
 			err = budgetError(limit)
@@ -615,8 +772,9 @@ func (a *Agent) callModel(ctx context.Context, req *Request, stream bool, emit e
 }
 
 // runTools executes a batch of tool calls and returns tool-result messages in
-// call order. EventToolResult and the messages carry the bounded result.
-func (a *Agent) runTools(ctx context.Context, rc *RunContext, reg *ToolRegistry, calls []ToolCall, emit emitFunc) ([]Message, error) {
+// call order along with the raw call results. EventToolResult and the messages
+// carry the bounded result.
+func (a *Agent) runTools(ctx context.Context, rc *RunContext, reg *ToolRegistry, calls []ToolCall, truncatedByLength bool, emit emitFunc) ([]Message, []ToolCallResult, error) {
 	mws := a.middleware
 	if a.cfg.toolTimeout > 0 {
 		// Innermost, so approval waits do not count against the tool timeout.
@@ -631,7 +789,7 @@ func (a *Agent) runTools(ctx context.Context, rc *RunContext, reg *ToolRegistry,
 	}, mws...)
 
 	pipeline := func(ctx context.Context, _ int, call ToolCall) (ToolCall, ToolResult, error) {
-		return a.handleCall(ctx, rc, reg, call, exec, emit)
+		return a.handleCall(ctx, rc, reg, call, truncatedByLength, exec, emit)
 	}
 	isSeq := func(name string) bool {
 		t, ok := reg.Get(name)
@@ -656,7 +814,7 @@ func (a *Agent) runTools(ctx context.Context, rc *RunContext, reg *ToolRegistry,
 		}
 		msgs[i] = ToolResultMessage(calls[i].ID, calls[i].Name, content, cr.Result.IsError)
 	}
-	return msgs, batchErr
+	return msgs, results, batchErr
 }
 
 // toolOutputLimit resolves the model-facing output limit for one tool.
@@ -728,7 +886,7 @@ func (a *Agent) checkPolicy(ctx context.Context, spec ToolSpec, call ToolCall) P
 // handleCall applies validation, hooks, permission policy, and middleware to a
 // single call. Hook rewrites (BeforeTool) are applied first, followed by policy
 // evaluation on final arguments.
-func (a *Agent) handleCall(ctx context.Context, rc *RunContext, reg *ToolRegistry, call ToolCall, exec ToolHandler, emit emitFunc) (ToolCall, ToolResult, error) {
+func (a *Agent) handleCall(ctx context.Context, rc *RunContext, reg *ToolRegistry, call ToolCall, truncatedByLength bool, exec ToolHandler, emit emitFunc) (ToolCall, ToolResult, error) {
 	t, ok := reg.Get(call.Name)
 	if !ok {
 		var names []string
@@ -738,6 +896,9 @@ func (a *Agent) handleCall(ctx context.Context, rc *RunContext, reg *ToolRegistr
 		return call, ErrorResult(fmt.Sprintf("Error: unknown tool %q. Available tools: %s", call.Name, strings.Join(names, ", "))), nil
 	}
 	if !json.Valid(call.Arguments) {
+		if truncatedByLength {
+			return call, ErrorResult(fmt.Sprintf("Error: arguments for %s are not valid JSON (response was truncated by max output token limit; retry with smaller arguments): %s", call.Name, call.Arguments)), nil
+		}
 		return call, ErrorResult(fmt.Sprintf("Error: arguments for %s are not valid JSON: %s", call.Name, call.Arguments)), nil
 	}
 	spec := t.Spec()
@@ -947,6 +1108,8 @@ func terminalStopReason(err error, current StopReason) StopReason {
 		return StopTimeout
 	case errors.Is(err, ErrMaxTurns):
 		return StopMaxTurns
+	case errors.Is(err, ErrLoopDetected):
+		return StopLoopDetected
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return StopCanceled
 	default:

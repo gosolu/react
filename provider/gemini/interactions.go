@@ -47,10 +47,12 @@ func (p *Provider) generateInteractions(ctx context.Context, req *react.Request)
 	}
 
 	if wire.Error != nil && wire.Error.Message != "" {
-		return nil, fmt.Errorf("gemini api error: %s (code %v)", wire.Error.Message, wire.Error.Code)
+		raw := fmt.Sprintf("%s %v", wire.Error.Message, wire.Error.Code)
+		return nil, provider.WrapClassifiedError(fmt.Errorf("gemini api error: %s (code %v)", wire.Error.Message, wire.Error.Code), 0, raw)
 	}
 	if len(wire.Errors) > 0 && wire.Errors[0].Message != "" {
-		return nil, fmt.Errorf("gemini api error: %s (code %v)", wire.Errors[0].Message, wire.Errors[0].Code)
+		raw := fmt.Sprintf("%s %v", wire.Errors[0].Message, wire.Errors[0].Code)
+		return nil, provider.WrapClassifiedError(fmt.Errorf("gemini api error: %s (code %v)", wire.Errors[0].Message, wire.Errors[0].Code), 0, raw)
 	}
 	if wire.Status == "failed" {
 		return nil, fmt.Errorf("gemini api error: interaction failed")

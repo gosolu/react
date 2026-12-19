@@ -37,6 +37,15 @@ func (a *Agent) Validate() error {
 	if a.cfg.contextBudget < 0 {
 		errs = append(errs, fmt.Errorf("agent: context budget must be >= 0, got %d", a.cfg.contextBudget))
 	}
+	if a.cfg.maxLengthContinuations < 0 {
+		errs = append(errs, fmt.Errorf("agent: auto continue on length must be >= 0, got %d", a.cfg.maxLengthContinuations))
+	}
+	if err := validateOverflowRecovery(a.cfg.overflowRecovery); err != nil {
+		errs = append(errs, err)
+	}
+	if err := validateLoopDetector(a.cfg.loopDetector); err != nil {
+		errs = append(errs, err)
+	}
 	if err := validateDuration("tool timeout", a.cfg.toolTimeout); err != nil {
 		errs = append(errs, err)
 	}
@@ -131,6 +140,44 @@ func validateDuration(name string, d time.Duration) error {
 		return fmt.Errorf("agent: %s must be >= 0, got %s", name, d)
 	}
 	return nil
+}
+
+func validateOverflowRecovery(cfg *OverflowRecoveryConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	var errs []error
+	if cfg.MaxRetries < 0 {
+		errs = append(errs, fmt.Errorf("agent: overflow recovery max retries must be >= 0, got %d", cfg.MaxRetries))
+	}
+	if cfg.ShrinkFactor != 0 {
+		if math.IsNaN(cfg.ShrinkFactor) || math.IsInf(cfg.ShrinkFactor, 0) || cfg.ShrinkFactor <= 0 || cfg.ShrinkFactor >= 1 {
+			errs = append(errs, fmt.Errorf("agent: overflow recovery shrink factor must be in (0, 1), got %v", cfg.ShrinkFactor))
+		}
+	}
+	if err := validateContextManager(cfg.Compactor); err != nil {
+		errs = append(errs, err)
+	}
+	return errors.Join(errs...)
+}
+
+func validateLoopDetector(cfg *LoopDetectorConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	var errs []error
+	if cfg.MaxIdenticalCalls < 0 {
+		errs = append(errs, fmt.Errorf("agent: loop detector max identical calls must be >= 0, got %d", cfg.MaxIdenticalCalls))
+	}
+	if cfg.MaxCycleRepeats < 0 {
+		errs = append(errs, fmt.Errorf("agent: loop detector max cycle repeats must be >= 0, got %d", cfg.MaxCycleRepeats))
+	}
+	switch cfg.Action {
+	case LoopActionWarn, LoopActionStop:
+	default:
+		errs = append(errs, fmt.Errorf("agent: invalid loop detector action %d", cfg.Action))
+	}
+	return errors.Join(errs...)
 }
 
 func validateBudget(b BudgetLimits) error {

@@ -848,3 +848,172 @@ func assertStrictPrefixExtension(t *testing.T, prev, next Request) {
 		}
 	}
 }
+
+func TestStopLengthAndLoopWarningPreserveKVPrefix(t *testing.T) {
+	t.Parallel()
+
+	t.Run("StopLength continuation is strict append-only prefix extension", func(t *testing.T) {
+		var reqs []Request
+		var calls int
+		prov := &stubProvider{
+			fn: func(_ context.Context, req *Request) (*Response, error) {
+				calls++
+				reqs = append(reqs, Request{
+					Model:    req.Model,
+					System:   req.System,
+					Tools:    cloneToolSpecs(req.Tools),
+					Messages: CloneMessages(req.Messages),
+				})
+				if calls < 3 {
+					return &Response{Message: AssistantText("chunk "), StopReason: StopLength}, nil
+				}
+				return &Response{Message: AssistantText("end"), StopReason: StopEnd}, nil
+			},
+		}
+
+		var breaks []string
+		a, err := New(
+			WithProvider(prov),
+			WithModel("m"),
+			WithSystemPrompt("Static prompt."),
+			WithAutoContinueOnLength(3),
+			WithPrefixStabilityCallback(func(_ context.Context, _ *RunContext, reason string) {
+				breaks = append(breaks, reason)
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.Run(context.Background(), "s-len-kv", "go"); err != nil {
+			t.Fatal(err)
+		}
+		if len(breaks) != 0 {
+			t.Fatalf("expected zero prefix breaks during StopLength continuation, got %v", breaks)
+		}
+		if len(reqs) != 3 {
+			t.Fatalf("expected 3 requests, got %d", len(reqs))
+		}
+		assertStrictPrefixExtension(t, reqs[0], reqs[1])
+		assertStrictPrefixExtension(t, reqs[1], reqs[2])
+	})
+
+	t.Run("LoopActionWarn reminder is strict append-only prefix extension", func(t *testing.T) {
+		flaky := NewTool("flaky", "flaky tool", func(_ context.Context, in struct {
+			Step string `json:"step"`
+		}) (string, error) {
+			if in.Step == "a" {
+				return "", context.DeadlineExceeded
+			}
+			return "ok", nil
+		}, ReadOnly())
+
+		var reqs []Request
+		var calls int
+		prov := &stubProvider{
+			fn: func(_ context.Context, req *Request) (*Response, error) {
+				calls++
+				reqs = append(reqs, Request{
+					Model:    req.Model,
+					System:   req.System,
+					Tools:    cloneToolSpecs(req.Tools),
+					Messages: CloneMessages(req.Messages),
+				})
+				if calls <= 2 {
+					return &Response{
+						Message: Message{
+							Role:      RoleAssistant,
+							ToolCalls: []ToolCall{{ID: "c", Name: "flaky", Arguments: json.RawMessage(`{"step":"a"}`)}},
+						},
+						StopReason: StopToolCall,
+					}, nil
+				}
+				return &Response{Message: AssistantText("done"), StopReason: StopEnd}, nil
+			},
+		}
+
+		var breaks []string
+		a, err := New(
+			WithProvider(prov),
+			WithModel("m"),
+			WithSystemPrompt("Static prompt."),
+			WithTools(flaky),
+			WithLoopDetector(LoopDetectorConfig{MaxIdenticalCalls: 2, Action: LoopActionWarn, MaxWarnings: 1}),
+			WithPrefixStabilityCallback(func(_ context.Context, _ *RunContext, reason string) {
+				breaks = append(breaks, reason)
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.Run(context.Background(), "s-loop-kv", "go"); err != nil {
+			t.Fatal(err)
+		}
+		if len(breaks) != 0 {
+			t.Fatalf("expected zero prefix breaks during LoopActionWarn, got %v", breaks)
+		}
+		for i := 1; i < len(reqs); i++ {
+			assertStrictPrefixExtension(t, reqs[i-1], reqs[i])
+		}
+	})
+
+	t.Run("reactive overflow recovery signals compaction and re-emits active ContextSources", func(t *testing.T) {
+		var reqs []Request
+		var calls int
+		prov := &stubProvider{
+			fn: func(_ context.Context, req *Request) (*Response, error) {
+				calls++
+				reqs = append(reqs, Request{
+					Model:    req.Model,
+					System:   req.System,
+					Tools:    cloneToolSpecs(req.Tools),
+					Messages: CloneMessages(req.Messages),
+				})
+				if calls == 1 {
+					return nil, ErrContextOverflow
+				}
+				return &Response{Message: AssistantText("ok"), StopReason: StopEnd}, nil
+			},
+		}
+
+		mem := NewInMemory()
+		_ = mem.Replace(context.Background(), "s-ov-kv", []Message{
+			UserText(strings.Repeat("old ", 1000)),
+			AssistantText(strings.Repeat("ans ", 1000)),
+		})
+
+		var breaks []string
+		a, err := New(
+			WithProvider(prov),
+			WithModel("m"),
+			WithStore(mem),
+			WithContextSources(StaticContextSource("workspace", 100, "cwd=/repo/app")),
+			WithOverflowRecovery(DefaultOverflowRecoveryConfig()),
+			WithPrefixStabilityCallback(func(_ context.Context, _ *RunContext, reason string) {
+				breaks = append(breaks, reason)
+			}),
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.Run(context.Background(), "s-ov-kv", "new question"); err != nil {
+			t.Fatalf("Run failed: %v", err)
+		}
+		if len(breaks) != 0 {
+			t.Fatalf("reactive overflow recovery must not trigger false prefix break warning, got %v", breaks)
+		}
+		if len(reqs) != 2 {
+			t.Fatalf("expected 2 requests, got %d", len(reqs))
+		}
+		// Active ContextSource must be re-emitted after reactive compaction.
+		foundCtx := false
+		for _, m := range reqs[1].Messages {
+			if strings.Contains(m.Text(), "cwd=/repo/app") {
+				foundCtx = true
+				break
+			}
+		}
+		if !foundCtx {
+			t.Fatalf("expected active ContextSource re-emitted after reactive overflow compaction, got %+v", reqs[1].Messages)
+		}
+	})
+}

@@ -453,13 +453,14 @@ func ParseChatCompletionsResponse(r io.Reader) (*react.Response, error) {
 		return nil, fmt.Errorf("chat completions: decode response: %w", err)
 	}
 	if chatResp.Error != nil && chatResp.Error.Message != "" {
+		raw := fmt.Sprintf("%s %s %v", chatResp.Error.Message, chatResp.Error.Type, chatResp.Error.Code)
 		if chatResp.Error.Type != "" {
-			return nil, fmt.Errorf("chat completions: api error: %s (%s)", chatResp.Error.Message, chatResp.Error.Type)
+			return nil, WrapClassifiedError(fmt.Errorf("chat completions: api error: %s (%s)", chatResp.Error.Message, chatResp.Error.Type), 0, raw)
 		}
 		if chatResp.Error.Code != nil && chatResp.Error.Code != "" && chatResp.Error.Code != float64(0) {
-			return nil, fmt.Errorf("chat completions: api error: %s (code %v)", chatResp.Error.Message, chatResp.Error.Code)
+			return nil, WrapClassifiedError(fmt.Errorf("chat completions: api error: %s (code %v)", chatResp.Error.Message, chatResp.Error.Code), 0, raw)
 		}
-		return nil, fmt.Errorf("chat completions: api error: %s", chatResp.Error.Message)
+		return nil, WrapClassifiedError(fmt.Errorf("chat completions: api error: %s", chatResp.Error.Message), 0, raw)
 	}
 	if len(chatResp.Choices) == 0 {
 		return nil, fmt.Errorf("chat completions: empty choices returned")

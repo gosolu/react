@@ -71,17 +71,14 @@ func (s *ContextSummarizer) FitPrompt(ctx context.Context, in PromptFitInput) ([
 	if in.Budget <= 0 || len(in.Msgs) == 0 {
 		return in.Msgs, false, nil
 	}
-	avail := in.Budget - EstimateText(in.System) - estimateToolsTokens(in.Tools)
-	us := splitUnits(in.Msgs, est)
-	total := 0
-	for _, u := range us {
-		total += u.tokens
-	}
-	if total <= avail {
+	cal := calibratePrompt(in, est)
+	avail := cal.avail
+	us := cal.units
+	if cal.total <= avail {
 		return in.Msgs, false, nil
 	}
 	if avail <= 0 {
-		out, compacted := windowWithTarget(in.System, in.Tools, in.Msgs, in.Budget, 0, est)
+		out, compacted := windowWithTarget(in, 0, est)
 		return out, compacted, nil
 	}
 
@@ -150,7 +147,7 @@ func (s *ContextSummarizer) FitPrompt(ctx context.Context, in PromptFitInput) ([
 				return trimSuffixPreservingPrefixWithTools(in.System, in.Tools, prefix, in.Msgs[us[mid].start:], in.Budget, est), true, nil
 			}
 		}
-		out, compacted := windowWithTarget(in.System, in.Tools, in.Msgs, in.Budget, 0, est)
+		out, compacted := windowWithTarget(in, 0, est)
 		return out, compacted, nil
 	}
 

@@ -2,6 +2,7 @@ package react
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
@@ -271,5 +272,118 @@ func TestContextSummarizerDoesNotDiscardFreshSummary(t *testing.T) {
 	validate(t, out)
 	if !strings.Contains(out[0].Text(), "SSSSSS") {
 		t.Fatalf("freshly generated summary was discarded: out[0]=%q", out[0].Text())
+	}
+}
+
+func TestActualTokenCalibrationAcrossContextManagers(t *testing.T) {
+	// Build a short 4-message conversation whose len/4 heuristic is tiny (~30 tokens),
+	// simulating dense tokens (e.g. CJK or symbols) where the provider reports 950 tokens.
+	msgs := []Message{
+		UserText("turn 1"),
+		AssistantText("reply 1"),
+		UserText("turn 2"),
+		AssistantText("reply 2"),
+		UserText("turn 3"),
+	}
+
+	// Without calibration, budget=1000 does NOT trigger compaction.
+	outUncal, compacted, err := (ContextWindow{}).FitPrompt(context.Background(), PromptFitInput{
+		Msgs:   msgs,
+		Budget: 1000,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compacted || len(outUncal) != len(msgs) {
+		t.Fatalf("expected no compaction without calibration, got compacted=%v len=%d", compacted, len(outUncal))
+	}
+
+	// With provider-reported KnownPrefixTokens=1200 for the first 4 messages,
+	// budget=1000 MUST trigger compaction on ContextWindow.
+	outCal, compacted, err := (ContextWindow{}).FitPrompt(context.Background(), PromptFitInput{
+		Msgs:              msgs,
+		Budget:            1000,
+		KnownPrefixTokens: 1200,
+		KnownPrefixMsgs:   4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !compacted || len(outCal) >= len(msgs) {
+		t.Fatalf("expected calibrated ContextWindow to compact, got compacted=%v len=%d", compacted, len(outCal))
+	}
+	if outCal[0].Role != RoleUser || outCal[len(outCal)-1].Text() != "turn 3" {
+		t.Fatalf("expected latest user turn preserved, got %+v", outCal)
+	}
+
+	// Conversely, if heuristic exceeds budget but provider reported far fewer tokens
+	// (e.g. highly compressible repeated ASCII), calibration avoids premature compaction.
+	longMsgs := []Message{
+		UserText(strings.Repeat("aaaa ", 400)),      // ~500 heuristic tokens
+		AssistantText(strings.Repeat("bbbb ", 400)), // ~500 heuristic tokens
+		UserText("short follow-up"),
+	}
+	outNoChurn, compacted, err := (ContextWindow{}).FitPrompt(context.Background(), PromptFitInput{
+		Msgs:              longMsgs,
+		Budget:            800,
+		KnownPrefixTokens: 450,
+		KnownPrefixMsgs:   2,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if compacted || len(outNoChurn) != len(longMsgs) {
+		t.Fatalf("expected calibration to prevent premature compaction, got compacted=%v len=%d", compacted, len(outNoChurn))
+	}
+
+	// Verify ToolResultPruner respects calibration and prunes large older tool output.
+	prunerMsgs := []Message{
+		UserText("start"),
+		{Role: RoleAssistant, ToolCalls: []ToolCall{{ID: "1", Name: "dump", Arguments: json.RawMessage(`{}`)}}},
+		ToolResultMessage("1", "dump", []Part{TextPart(strings.Repeat("X", 10000))}, false),
+		UserText("u2"),
+		AssistantText("a2"),
+		UserText("u3"),
+	}
+	pruner := ToolResultPruner{ThresholdBytes: 4096, HeadBytes: 1024, TailBytes: 512, ProtectRecentUnits: 2}
+	prunedOut, didPrune, err := pruner.FitPrompt(context.Background(), PromptFitInput{
+		Msgs:              prunerMsgs,
+		Budget:            5000, // heuristic is ~2550 (under budget), but calibrated is 6000 (over budget)
+		KnownPrefixTokens: 6000,
+		KnownPrefixMsgs:   5,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !didPrune || !strings.Contains(prunedOut[2].Text(), "pruned") {
+		t.Fatalf("expected calibrated ToolResultPruner to prune old tool output, didPrune=%v textLen=%d", didPrune, len(prunedOut[2].Text()))
+	}
+
+	// Verify ContextSummarizer triggers under calibration too.
+	sumProv := &testSummarizeProvider{text: "CALIBRATED_SUMMARY"}
+	summarizer := &ContextSummarizer{Provider: sumProv, Model: "m", RecentRatio: 0.5}
+	sumOut, didSum, err := summarizer.FitPrompt(context.Background(), PromptFitInput{
+		Msgs:              msgs,
+		Budget:            1000,
+		KnownPrefixTokens: 1500,
+		KnownPrefixMsgs:   4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !didSum || sumProv.calls != 1 || !strings.Contains(sumOut[0].Text(), "CALIBRATED_SUMMARY") {
+		t.Fatalf("expected calibrated ContextSummarizer to summarize, didSum=%v calls=%d out=%+v", didSum, sumProv.calls, sumOut)
+	}
+}
+
+func TestPromptUsageTokensAccounting(t *testing.T) {
+	if got := promptUsageTokens(Usage{InputTokens: 1000, CacheReadTokens: 800}); got != 1000 {
+		t.Fatalf("inclusive accounting: got %d, want 1000", got)
+	}
+	if got := promptUsageTokens(Usage{InputTokens: 50, CacheReadTokens: 900, CacheWriteTokens: 50}); got != 1000 {
+		t.Fatalf("anthropic exclusive accounting: got %d, want 1000", got)
+	}
+	if got := promptUsageTokens(Usage{}); got != 0 {
+		t.Fatalf("zero usage: got %d, want 0", got)
 	}
 }
